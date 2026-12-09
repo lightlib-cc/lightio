@@ -1,0 +1,3 @@
+[submodule "lightc"]
+	path = lightc
+	url = https://github.com/lightlib-cc/lightc.git

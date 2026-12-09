@@ -1,0 +1,59 @@
+# lightio
+
+TCP servers for programs built on lightc, on io_uring and coroutines: each connection runs its handler in a coroutine of its own, whose reads, writes and sleeps look blocking but suspend it until the ring completes them, while one loop per thread drives the ring.
+
+```c
+#include <lightio/lightio.h>
+
+static void handle(lio_stream *s) {
+    char buf[4096];
+    int32_t n = lio_read(s, buf, sizeof(buf));
+    if (n > 0) lio_write(s, buf, (uint32_t)n);
+}
+
+int main(void) {
+    lc_result_ptr made = lio_loop_create_ex();
+    if (made.error) return 1;
+    lio_loop *loop = made.value;
+    if (lio_tcp_serve(loop, 8080, handle).error) return 1;
+    lio_loop_run(loop);              /* until lio_loop_stop */
+    lio_loop_destroy(loop);
+    return 0;
+}
+```
+
+| Function                                                           | What it does                                                                              |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `lio_loop_create`, `lio_loop_create_ex`                            | A loop with its own ring and the eventfd that wakes it; `_ex` says why one cannot be made |
+| `lio_tcp_serve`                                                    | Listen on a port and run the handler, in a coroutine of its own, for each connection      |
+| `lio_loop_run`, `lio_loop_run_threaded`                            | Run the loop on this thread, or on that many workers, each with a loop of its own         |
+| `lio_loop_stop`, `lio_loop_error`                                  | Stop a run, from any thread or a signal handler; why a run ended early                    |
+| `lio_read`, `lio_write`, `lio_sleep`, `lio_close`, `lio_stream_fd` | A connection's I/O, from its handler                                                      |
+| `lio_loop_destroy`                                                 | Cancel what is in flight, close every connection and free the loop                        |
+
+`<lightio/lightio.h>` gives each function's contract: what it returns, its errors, and what a handler may do. The prefix is `lio_`, as it was in lightc.
+
+## Building
+
+lightio builds on lightc's public headers alone, and needs the coroutine context those give from lightc 0.2.2 (`LC_HAS_COROUTINE_CONTEXT`). `configure` finds lightc as `LIGHTC=/path`, then the submodule `lightc/`, then a sibling checkout `../lightc/`. The submodule pins a commit of lightc's `0.2.2-pre`, until v0.2.2 is tagged. `configure` configures and builds only the submodule, in lightio's mode; another tree must already have its `build/liblightc.a`.
+
+```sh
+git submodule update --init
+./configure debug          # or release (the default), tiny, ubsan, faultinject; --pie or --no-pie; ./configure clean removes build/
+ninja                      # build/liblightio.a, the suite, the regress programs and the examples
+ninja test                 # the suite, the regress programs of fixed defects and lightio_test
+sh ci/headers.sh gcc clang # the public header alone, as C23 and as C17
+sh ci/abi-check.sh gcc aarch64-linux-gnu-gcc   # src/lightio_kernel.h against each arch's UAPI headers
+```
+
+The programs link as lightc 0.2.2 links its own: static PIEs, but in tiny, which links static executables. `faultinject` builds lightc with its system call fault injection, which three tests of the regress programs need.
+
+lightio needs io_uring, Linux 5.5 or newer. Where the kernel has none, or forbids it, as under qemu-user or a seccomp filter that refuses `io_uring_setup`, `lio_loop_create_ex` says so, and the suite and most regress programs skip every test, which lightc's runner counts as a failure.
+
+A program links `liblightio.a` before `liblightc.a`, with lightc's flags, and puts lightio's `include/` before lightc's: lightc 0.2.x still has its own copy of `<lightio/lightio.h>`, and of `lightio.o` in `liblightc.a`, which 0.3.0 removes. Linked first, `liblightio.a` gives every `lio_` function, and the linker takes nothing of lightc's copy.
+
+The programs here use helpers of the lightc tree that `configure` finds: the suite and the regress programs its `tests/test.h`, `tests/uring_fault.h` and its runner, `tests/run.sh`; `lightio_test` its `examples/checks.h`. `tests/regress/manifest` says how a fixed defect gets its regress program.
+
+## License
+
+MIT, as lightc's: see `LICENSE`.
