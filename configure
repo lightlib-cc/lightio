@@ -18,7 +18,8 @@
 #
 # Then, in the tree root:
 #   ninja                    — build the library, build/liblightio.a, its
-#                              suite, regress programs and examples
+#                              suite, regress programs, examples and
+#                              benchmark
 #   ninja test               — check the ABI tag of <lightio/version.h>,
 #                              then run the suite, the regress programs of
 #                              fixed defects and lightio_test, which checks
@@ -26,6 +27,9 @@
 #   ninja regress            — run the regress programs of fixed defects
 #   ninja regress-pending    — run those of defects not fixed yet, which
 #                              fail until they are, and list each
+#   ninja bench              — run the benchmark, bench/bench_echo.c: an
+#                              echo server on lightio and its client, on
+#                              two CPUs; see the program's comment
 #
 # The modes are lightc's. Each builds freestanding programs on lightc, as
 # lightc builds its own. lightio runs on io_uring: where the kernel gives
@@ -474,6 +478,12 @@ rule run_regress_pending
   description = Running the pending regress programs
   pool = console
 
+# Each benchmark in turn; one that fails stops the rest.
+rule run_benchmarks
+  command = for t in \$in; do \$\$t || exit 1; done
+  description = Running the benchmark
+  pool = console
+
 # --- The library ---
 
 build \$builddir/lib/lightio.o: cc src/lightio.c
@@ -511,13 +521,20 @@ build \$builddir/lightio_echo: link \$builddir/lightio_echo.o | ${LINK_DEPS}
 build \$builddir/lightio_http.o: cc examples/lightio_http.c
 build \$builddir/lightio_http: link \$builddir/lightio_http.o | ${LINK_DEPS}
 
+# --- The benchmark, which says in its lines what mode it was built in ---
+
+build \$builddir/bench_echo.o: cc bench/bench_echo.c
+  cflags = \$cflags -DLIO_BENCH_MODE=\\"${MODE}\\"
+build \$builddir/bench_echo: link \$builddir/bench_echo.o | ${LINK_DEPS}
+
 # --- What ninja and ninja test do ---
 
 build test: run_tests \$builddir/test_lightio${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
 ${REGRESS_EDGE}
 ${PENDING_EDGE}
+build bench: run_benchmarks \$builddir/bench_echo
 
-build all: phony \$builddir/liblightio.a \$builddir/test_lightio${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http
+build all: phony \$builddir/liblightio.a \$builddir/test_lightio${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
 default all
 EOF
 
