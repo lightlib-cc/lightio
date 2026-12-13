@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Every freestanding mode on both arches, against the pinned lightc, which
+  # configure builds in the same mode: configure, build, then ninja test,
+  # which runs the suite on lightc's tests/test.h, the regress programs of
+  # fixed defects and lightio_test, which checks its own results. ninja also
+  # builds the two example servers, which no cell runs. The runners' kernels
+  # have io_uring, so no test may skip for want of it: lightc's runner fails
+  # a program that skips every test. faultinject also compiles the regress
+  # programs' fault-rule tests. CFLAGS=-Werror makes every warning of
+  # lightio's fail the cell; lightc's build gets none of it.
+  build:
+    name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} ${{ matrix.cc }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        mode: [debug, release, tiny, ubsan, faultinject, release --no-pie]
+        cc: [gcc-14]
+        include:
+          - runner: ubuntu-24.04
+            mode: release
+            cc: clang
+          - runner: ubuntu-24.04-arm
+            mode: release
+            cc: clang
+    env:
+      CC: ${{ matrix.cc }}
+      CFLAGS: -Werror
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      # apt asks a mirror that doesn't answer for 30 s three times, unless
+      # told otherwise.
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightio-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ${{ matrix.cc }}
+      # Ubuntu's AppArmor restricts unprivileged user namespaces by default.
+      # lio-1's and lio-5's cases of a loop in a network namespace of its
+      # own then skip; lift that so they run.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Configure
+        run: |
+          "$CC" --version | head -n 1
+          ./configure ${{ matrix.mode }}
+      - name: Build
+        run: ninja
+      - name: Test
+        run: ninja test
+
+  # Each public header alone, with each compiler, as C23 and as C17: GCC 14,
+  # GCC 13 (the runner's gcc, which compiles as C23 only), clang, and on
+  # x86_64 the aarch64 cross compiler. Then src/lightio_kernel.h against
+  # each arch's UAPI headers: the runner's own, and on x86_64 the aarch64
+  # cross compiler's.
+  headers:
+    name: Headers and ABI (${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            packages: gcc-14 clang gcc-aarch64-linux-gnu
+            compilers: gcc-14 gcc clang aarch64-linux-gnu-gcc
+          - runner: ubuntu-24.04-arm
+            packages: gcc-14 clang
+            compilers: gcc-14 gcc clang
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - name: Install the compilers
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightio-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.packages }}
+      - name: Headers
+        run: sh ci/headers.sh ${{ matrix.compilers }}
+      - name: ABI
+        run: sh ci/abi-check.sh ${{ matrix.compilers }}
