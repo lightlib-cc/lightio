@@ -14,6 +14,23 @@
 #include "lightio_kernel.h"  /* LIO_IORING_OP_*, LIO_SOCK_CLOEXEC, lio_timespec */
 
 /* ========================================================================
+ * The ABI tag
+ * ======================================================================== */
+
+/* lio_abi_MAJOR_MINOR, which each object compiled with lightio's headers
+ * refers to: see <lightio/version.h>. It is an absolute symbol, with no
+ * storage, defined once, here.
+ *
+ * It is in this object, which holds every lio_ function, and not in one of
+ * its own, as lightc's tag is in its version.o: a program that refers to
+ * it links this object. One that took lightc 0.2.x's own copy of the lio_
+ * functions from liblightc.a, as when liblightc.a comes first in its link,
+ * then links both copies, and fails on the functions they both define,
+ * instead of running lightc's copy under lightio's headers. */
+__asm__(".globl " LIO_ABI_STRING(LIO_ABI_TAG) "\n\t"
+        ".set " LIO_ABI_STRING(LIO_ABI_TAG) ", 0");
+
+/* ========================================================================
  * Constants
  * ======================================================================== */
 

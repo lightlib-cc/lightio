@@ -1988,6 +1988,46 @@ static void test_lightio_completions_that_match_nothing_stop_the_program(void) {
     expect_forged_panic(3ULL << 62, 0, "names no operation");
 }
 
+/* ===== <lightio/version.h>: the version and the feature macros =====
+ *
+ * lio_version() is the three version macros as one number. Each feature
+ * macro of 0.1.0 is defined, as 0.1.0's number, 10099, and what it covers
+ * is there, with the types it has here, so that a program that tests the
+ * macro can use it: the names and types are checked as this file compiles,
+ * the values as it runs. A macro keeps its value once its release is out.
+ */
+
+#if !defined(LIO_HAS_LOOP_ERROR) || !defined(LIO_HAS_LOOP_CREATE_EX) || \
+    !defined(LIO_HAS_IDLE_LIMIT) || !defined(LIO_HAS_SLEEP_RESULT) ||   \
+    !defined(LIO_HAS_WRITE_PARTIAL)
+#error "<lightio/version.h> lacks a feature macro of lightio 0.1.0"
+#endif
+
+_Static_assert(__builtin_types_compatible_p(typeof(&lio_loop_error), int32_t (*)(const lio_loop *)),
+               "LIO_HAS_LOOP_ERROR covers lio_loop_error");
+_Static_assert(__builtin_types_compatible_p(typeof(&lio_loop_create_ex), lc_result_ptr (*)(void)),
+               "LIO_HAS_LOOP_CREATE_EX covers lio_loop_create_ex");
+_Static_assert(__builtin_types_compatible_p(typeof(&lio_loop_set_idle_limit), lc_result (*)(lio_loop *, int64_t)),
+               "LIO_HAS_IDLE_LIMIT covers lio_loop_set_idle_limit");
+_Static_assert(__builtin_types_compatible_p(typeof(&lio_loop_idle_limit), int64_t (*)(const lio_loop *)),
+               "LIO_HAS_IDLE_LIMIT covers lio_loop_idle_limit");
+_Static_assert(LIO_IDLE_LIMIT_DEFAULT_MS == 30000 && LIO_IDLE_LIMIT_MAX_MS == 86400000 &&
+               LIO_NO_IDLE_LIMIT == INT64_MAX,
+               "LIO_HAS_IDLE_LIMIT covers the idle limit's macros");
+_Static_assert(__builtin_types_compatible_p(typeof(&lio_sleep), int32_t (*)(lio_stream *, int64_t)),
+               "LIO_HAS_SLEEP_RESULT covers lio_sleep's int32_t");
+_Static_assert(__builtin_types_compatible_p(typeof(&lio_write), int32_t (*)(lio_stream *, const void *, uint32_t)),
+               "LIO_HAS_WRITE_PARTIAL covers lio_write");
+
+static void test_lightio_version_and_feature_macros(void) {
+    TEST_ASSERT_EQ(lio_version(), LIO_VERSION_MAJOR * 10000 + LIO_VERSION_MINOR * 100 + LIO_VERSION_PATCH);
+    TEST_ASSERT_EQ(LIO_HAS_LOOP_ERROR, 10099);
+    TEST_ASSERT_EQ(LIO_HAS_LOOP_CREATE_EX, 10099);
+    TEST_ASSERT_EQ(LIO_HAS_IDLE_LIMIT, 10099);
+    TEST_ASSERT_EQ(LIO_HAS_SLEEP_RESULT, 10099);
+    TEST_ASSERT_EQ(LIO_HAS_WRITE_PARTIAL, 10099);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -2025,6 +2065,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_threaded_workers_take_the_idle_limit);
     TEST_RUN(test_lightio_a_late_cancel_does_not_touch_the_next_request);
     TEST_RUN(test_lightio_completions_that_match_nothing_stop_the_program);
+    TEST_RUN(test_lightio_version_and_feature_macros);
 
     return test_main();
 }

@@ -2,6 +2,7 @@
 #define LIGHTIO_H
 
 #include <lightc/types.h>
+#include <lightio/version.h>
 
 /*
  * lightio — ultrafast async I/O framework.
@@ -44,7 +45,12 @@
  * Misuse stops the program. A call that only a mistake of the program can
  * make, and that would corrupt memory if it went on, ends the process with
  * lc_panic, which prints the call's name and why, as each call below says,
- * and does so in every build. */
+ * and does so in every build.
+ *
+ * <lightio/version.h>, included above, gives lightio's version, the ABI
+ * tag that keeps a program from linking with a library of another minor
+ * version, and the feature macros, LIO_HAS_<NAME>, that a program tests
+ * for a call. */
 
 /* Forward declarations */
 typedef struct lio_loop lio_loop;

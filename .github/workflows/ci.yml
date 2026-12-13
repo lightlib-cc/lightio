@@ -18,8 +18,10 @@ concurrency:
 jobs:
   # Every freestanding mode on both arches, against the pinned lightc, which
   # configure builds in the same mode: configure, build, then ninja test,
-  # which runs the suite on lightc's tests/test.h, the regress programs of
-  # fixed defects and lightio_test, which checks its own results. ninja also
+  # which first links a program with a header and with a library of another
+  # minor version, which must fail on the ABI tag (tests/abi_tag.sh), then
+  # runs the suite on lightc's tests/test.h, the regress programs of fixed
+  # defects and lightio_test, which checks its own results. ninja also
   # builds the two example servers, which no cell runs. The runners' kernels
   # have io_uring, so no test may skip for want of it: lightc's runner fails
   # a program that skips every test. faultinject also compiles the regress
@@ -76,7 +78,8 @@ jobs:
   # GCC 13 (the runner's gcc, which compiles as C23 only), clang, and on
   # x86_64 the aarch64 cross compiler. Then src/lightio_kernel.h against
   # each arch's UAPI headers: the runner's own, and on x86_64 the aarch64
-  # cross compiler's.
+  # cross compiler's; and <lightio/version.h>: its version and feature
+  # macros, and the ABI tag that each compiler's objects refer to.
   headers:
     name: Headers and ABI (${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
     runs-on: ${{ matrix.runner }}

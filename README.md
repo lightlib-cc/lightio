@@ -34,6 +34,8 @@ int main(void) {
 
 `<lightio/lightio.h>` gives each function's contract: what it returns, its errors, and what a handler may do. The prefix is `lio_`, as it was in lightc.
 
+`<lightio/version.h>`, which `<lightio/lightio.h>` includes, gives the version, `LIO_VERSION_*` and `lio_version()`, and a feature macro for each call a program may test for, such as `LIO_HAS_IDLE_LIMIT`, in place of lightc's `LC_HAS_LIO_*`. Each object compiled with it refers to the ABI tag `lio_abi_MAJOR_MINOR`, which `liblightio.a` defines, so a program built with the headers of one minor version does not link with the library of another.
+
 ## Building
 
 lightio builds on lightc's public headers alone, and needs the coroutine context those give from lightc 0.2.2 (`LC_HAS_COROUTINE_CONTEXT`). `configure` finds lightc as `LIGHTC=/path`, then the submodule `lightc/`, then a sibling checkout `../lightc/`. The submodule pins a commit of lightc's `0.2.2-pre`, until v0.2.2 is tagged. `configure` configures and builds only the submodule, in lightio's mode; another tree must already have its `build/liblightc.a`.
@@ -42,16 +44,16 @@ lightio builds on lightc's public headers alone, and needs the coroutine context
 git submodule update --init
 ./configure debug          # or release (the default), tiny, ubsan, faultinject; --pie or --no-pie; ./configure clean removes build/
 ninja                      # build/liblightio.a, the suite, the regress programs and the examples
-ninja test                 # the suite, the regress programs of fixed defects and lightio_test
-sh ci/headers.sh gcc clang # the public header alone, as C23 and as C17
-sh ci/abi-check.sh gcc aarch64-linux-gnu-gcc   # src/lightio_kernel.h against each arch's UAPI headers
+ninja test                 # the ABI tag's links, the suite, the regress programs of fixed defects and lightio_test
+sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
+sh ci/abi-check.sh gcc aarch64-linux-gnu-gcc   # src/lightio_kernel.h against each arch's UAPI headers, and <lightio/version.h>
 ```
 
 The programs link as lightc 0.2.2 links its own: static PIEs, but in tiny, which links static executables. `faultinject` builds lightc with its system call fault injection, which three tests of the regress programs need.
 
 lightio needs io_uring, on Linux 6.1 or newer, the oldest long-term kernel still maintained. Where the kernel has none, or forbids it, as under qemu-user or a seccomp filter that refuses `io_uring_setup`, `lio_loop_create_ex` says so, and the suite and most regress programs skip every test, which lightc's runner counts as a failure.
 
-A program links `liblightio.a` before `liblightc.a`, with lightc's flags, and puts lightio's `include/` before lightc's: lightc 0.2.x still has its own copy of `<lightio/lightio.h>`, and of `lightio.o` in `liblightc.a`, which 0.3.0 removes. Linked first, `liblightio.a` gives every `lio_` function, and the linker takes nothing of lightc's copy.
+A program links `liblightio.a` before `liblightc.a`, with lightc's flags, and puts lightio's `include/` before lightc's: lightc 0.2.x still has its own copy of `<lightio/lightio.h>`, and of `lightio.o` in `liblightc.a`, which 0.3.0 removes. Linked first, `liblightio.a` gives every `lio_` function, and the linker takes nothing of lightc's copy. A program compiled with lightio's headers that links it after `liblightc.a`, or not at all, fails to link: on the functions both copies define, or on the ABI tag, which only `liblightio.a` defines.
 
 The programs here use helpers of the lightc tree that `configure` finds: the suite and the regress programs its `tests/test.h`, `tests/uring_fault.h` and its runner, `tests/run.sh`; `lightio_test` its `examples/checks.h`. `tests/regress/manifest` says how a fixed defect gets its regress program.
 
