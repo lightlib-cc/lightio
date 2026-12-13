@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Each action is pinned by the commit it runs, as a tag can be moved to
+# another: what runs is what was reviewed. The token can only read, and
+# checkout keeps no copy of it in the tree.
 permissions:
   contents: read
 
@@ -43,9 +46,10 @@ jobs:
       CC: ${{ matrix.cc }}
       CFLAGS: -Werror
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: true
+          persist-credentials: false
       # apt asks a mirror that doesn't answer for 30 s three times, unless
       # told otherwise.
       - name: Install the toolchain
@@ -88,9 +92,10 @@ jobs:
             packages: gcc-14 clang
             compilers: gcc-14 gcc clang
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           submodules: true
+          persist-credentials: false
       - name: Install the compilers
         run: |
           echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
