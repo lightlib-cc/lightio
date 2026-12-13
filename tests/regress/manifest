@@ -31,16 +31,19 @@
 #
 # lio-1 and lio-5 share tests/regress/lio-stop.h, and LIO-foreign-task,
 # LIO-reentrant-run, LIO-destroy-in-handler and LIO-current-slot, whose
-# tests are death tests, share tests/regress/lio-misuse.h. Each program
+# tests are death tests, share tests/regress/lio-misuse.h, which
+# tests/test_lightio.c's death tests use too. Each program
 # that runs a loop needs io_uring and skips, saying why, where the kernel
 # has none.
 # lio-4's and xm-destroy-inflight-unmap's fault-rule tests are compiled only
 # in ./configure faultinject.
 
+LIO-accept-at-full      gating
 LIO-coro-stack-align    gating
 LIO-current-slot        gating
 LIO-destroy-in-handler  gating
 LIO-foreign-task        gating
+LIO-idle-slots          gating
 LIO-reentrant-run       gating
 LIO-shutdown-leak       gating
 LIO-sleep-silent        gating

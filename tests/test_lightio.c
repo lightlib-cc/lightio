@@ -20,7 +20,8 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
-#include "uring_fault.h"   /* in_child and the seccomp filter's parts */
+#include "uring_fault.h"          /* in_child and the seccomp filter's parts */
+#include "regress/lio-misuse.h"   /* misuse_expect_panic, for completions that match nothing */
 
 /* Set by main's probe; without io_uring each test skips. */
 static bool io_uring_available;
@@ -1440,6 +1441,553 @@ static void test_lightio_handler_runs_a_loop_of_its_own(void) {
     expect_returns_in_child(a_loop_of_its_own);
 }
 
+/* ===== The idle limit =====
+ *
+ * A loop starts with an idle limit of LIO_IDLE_LIMIT_DEFAULT_MS. A program
+ * sets it from 1 ms to LIO_IDLE_LIMIT_MAX_MS, or turns it off with
+ * LIO_NO_IDLE_LIMIT, and any other value, 0 among them, gets LC_ERR_INVAL
+ * and leaves it as it was. tests/regress/LIO-idle-slots checks that 1,024
+ * silent clients give their slots back within the limit, and the tests
+ * below the rest of its contract.
+ */
+
+static void test_lightio_idle_limit_is_set_within_its_range(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    lio_loop *loop = lio_loop_create();
+    TEST_REQUIRE_NOT_NULL(loop);
+    TEST_ASSERT_EQ(lio_loop_idle_limit(loop), (int64_t)30000);
+    TEST_ASSERT_EQ(lio_loop_idle_limit(loop), (int64_t)LIO_IDLE_LIMIT_DEFAULT_MS);
+
+    static const int64_t good[] = { 1, 200, 30000, LIO_IDLE_LIMIT_MAX_MS, LIO_NO_IDLE_LIMIT, 1000 };
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        TEST_ASSERT_OK(lio_loop_set_idle_limit(loop, good[i]));
+        TEST_ASSERT_EQ(lio_loop_idle_limit(loop), good[i]);
+    }
+    static const int64_t bad[] = { 0, -1, -1000, INT64_MIN, LIO_IDLE_LIMIT_MAX_MS + 1, INT64_MAX - 1 };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        lc_result set = lio_loop_set_idle_limit(loop, bad[i]);
+        TEST_ASSERT_EQ(set.error, LC_ERR_INVAL);
+        TEST_ASSERT_EQ(lio_loop_idle_limit(loop), (int64_t)1000);   /* as it was */
+    }
+    lio_loop_destroy(loop);
+}
+
+/* A loop with `idle_ms`, listening on port 0 with handler, and run on
+ * *server; its port, or 0. */
+static uint16_t serve_with_limit(lio_loop **loop, int64_t idle_ms, lio_handler handler, lc_thread *server) {
+    *loop = lio_loop_create();
+    if (!*loop || lc_is_err(lio_loop_set_idle_limit(*loop, idle_ms))) return 0;
+    int32_t listener = next_fd();
+    if (listener < 0 || lc_is_err(lio_tcp_serve(*loop, 0, handler))) return 0;
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) return 0;
+    if (lc_is_err(lc_thread_create(server, server_thread, *loop))) return 0;
+    return lc_network_to_host_16(bound.port);
+}
+
+/* Waits for *value to reach at_least, wait_ms at most. */
+static bool wait_at_most(_Atomic(int32_t) *value, int32_t at_least, int32_t wait_ms) {
+    for (int32_t i = 0; i < wait_ms && atomic_load(value) < at_least; i++) lc_time_sleep_milliseconds(1);
+    return atomic_load(value) >= at_least;
+}
+
+#define IDLE_MS    200
+#define IDLE_SLACK 300   /* past the limit, for a timeout to come */
+#define NS_PER_MS  1000000
+
+/* ===== A read and a write that wait past the limit time out =====
+ *
+ * With a limit of IDLE_MS, a handler reads from a client that sends
+ * nothing, then writes 64 MiB to it, as it reads nothing, again and again,
+ * WRITES times at most, until a write sends nothing. The handler's socket
+ * gets a send buffer of a fixed size, SO_SNDBUF, which the kernel then
+ * does not grow. The read must give -LC_ERR_TIMEDOUT; the first write the
+ * count it sent before the buffers filled, fewer than it was given; and a
+ * later one, which sends nothing as the client reads nothing,
+ * -LC_ERR_TIMEDOUT. Each call must take IDLE_MS or more, and less than
+ * IDLE_MS and IDLE_SLACK more than that.
+ */
+
+#define BIG          (64u << 20)
+#define WRITES       4
+#define SO_SNDBUF_OPT 7   /* asm-generic, as on both arches */
+
+static const uint8_t *idle_big;   /* BIG zero bytes, read only */
+static int32_t idle_results[1 + WRITES];
+static int64_t idle_took[1 + WRITES];
+static int32_t idle_calls;
+static _Atomic(int32_t) idle_done;
+
+static void time_out_both_ways(lio_stream *stream) {
+    int32_t size = 64 * 1024;
+    (void)lc_socket_set_option(lio_stream_fd(stream), LC_SOL_SOCKET, SO_SNDBUF_OPT, &size, sizeof size);
+    char byte;
+    int64_t began = lc_time_now_monotonic();
+    idle_results[0] = lio_read(stream, &byte, 1);
+    idle_took[0] = lc_time_now_monotonic() - began;
+    idle_calls = 1;
+    while (idle_calls < 1 + WRITES) {
+        began = lc_time_now_monotonic();
+        int32_t wrote = lio_write(stream, idle_big, BIG);
+        idle_took[idle_calls] = lc_time_now_monotonic() - began;
+        idle_results[idle_calls++] = wrote;
+        if (wrote <= 0) break;
+    }
+    atomic_store(&idle_done, 1);
+}
+
+static void test_lightio_idle_read_and_write_time_out(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    void *mapped = lc_kernel_map_memory(NULL, BIG, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(mapped != MAP_FAILED);
+    idle_big = mapped;
+    lio_loop *loop;
+    lc_thread server;
+    uint16_t port = serve_with_limit(&loop, IDLE_MS, time_out_both_ways, &server);
+    TEST_REQUIRE_NEQ(port, 0);
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, port);
+    TEST_REQUIRE_OK(c);
+    TEST_REQUIRE(wait_at_most(&idle_done, 1, (1 + WRITES) * (IDLE_MS + IDLE_SLACK) + 1000));
+
+    lc_print_string(TEST_FD, "  read: ", 8);
+    lc_print_signed(TEST_FD, idle_results[0]);
+    lc_print_string(TEST_FD, ", writes:", 9);
+    for (int32_t i = 1; i < idle_calls; i++) {
+        lc_print_string(TEST_FD, " ", 1);
+        lc_print_signed(TEST_FD, idle_results[i]);
+    }
+    lc_print_newline(TEST_FD);
+    TEST_ASSERT_EQ(idle_results[0], -LC_ERR_TIMEDOUT);
+    TEST_ASSERT(idle_calls >= 3);   /* a write that sent some, then one that sent none */
+    TEST_ASSERT(idle_results[1] > 0 && idle_results[1] < (int32_t)BIG);   /* what went before the timeout */
+    TEST_ASSERT_EQ(idle_results[idle_calls - 1], -LC_ERR_TIMEDOUT);
+    for (int32_t i = 0; i < idle_calls; i++) {
+        TEST_ASSERT(idle_took[i] >= (int64_t)IDLE_MS * NS_PER_MS);                /* never early */
+        TEST_ASSERT(idle_took[i] < (int64_t)(IDLE_MS + IDLE_SLACK) * NS_PER_MS);  /* and soon after */
+    }
+    lc_socket_close((int32_t)c.value);
+    stop_and_join(loop, &server);
+    lio_loop_destroy(loop);
+}
+
+/* ===== The limit does not cut a sleep =====
+ *
+ * lio_sleep's time is its own bound: with a limit of IDLE_MS, a sleep of
+ * twice that returns 0, after its time, and a read after it, from a
+ * client that sends nothing, still times out.
+ */
+
+static int32_t nap_result = 1, nap_read_result;
+static int64_t nap_took;
+static _Atomic(int32_t) nap_done;
+
+static void sleep_longer_than_the_limit(lio_stream *stream) {
+    int64_t began = lc_time_now_monotonic();
+    nap_result = lio_sleep(stream, 2 * IDLE_MS);
+    nap_took = lc_time_now_monotonic() - began;
+    char byte;
+    nap_read_result = lio_read(stream, &byte, 1);
+    atomic_store(&nap_done, 1);
+}
+
+static void test_lightio_idle_limit_does_not_cut_a_sleep(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    lio_loop *loop;
+    lc_thread server;
+    uint16_t port = serve_with_limit(&loop, IDLE_MS, sleep_longer_than_the_limit, &server);
+    TEST_REQUIRE_NEQ(port, 0);
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, port);
+    TEST_REQUIRE_OK(c);
+    TEST_REQUIRE(wait_at_most(&nap_done, 1, 3 * IDLE_MS + 2 * IDLE_SLACK));
+    TEST_ASSERT_EQ(nap_result, 0);
+    TEST_ASSERT(nap_took >= (int64_t)2 * IDLE_MS * NS_PER_MS);
+    TEST_ASSERT_EQ(nap_read_result, -LC_ERR_TIMEDOUT);
+    lc_socket_close((int32_t)c.value);
+    stop_and_join(loop, &server);
+    lio_loop_destroy(loop);
+}
+
+/* ===== A wait keeps the limit it began with =====
+ *
+ * A change of the limit applies to the waits that begin after it. Client
+ * A's read begins under the loop's first limit; then the test sets
+ * IDLE_MS, and client B's read begins: B's must time out after IDLE_MS,
+ * while A's still waits, and gets the byte A sends after that. The first
+ * limit is LIO_NO_IDLE_LIMIT, under which A's read has no limit at all,
+ * then 5 s, which arms the loop's wait for A's deadline: B's, nearer, must
+ * end the wait in time all the same.
+ */
+
+static int32_t kept_results[2];
+static int64_t kept_took[2];
+static _Atomic(int32_t) kept_started, kept_done;
+
+static void read_once_timed(lio_stream *stream) {
+    int32_t i = atomic_fetch_add(&kept_started, 1);
+    int64_t began = lc_time_now_monotonic();
+    char byte;
+    int32_t got = lio_read(stream, &byte, 1);
+    if (i < 2) {
+        kept_results[i] = got;
+        kept_took[i] = lc_time_now_monotonic() - began;
+    }
+    atomic_fetch_add(&kept_done, 1);
+}
+
+static void check_a_wait_keeps_its_limit(int64_t first_limit) {
+    for (int32_t i = 0; i < 2; i++) kept_results[i] = 1;
+    atomic_store(&kept_started, 0);
+    atomic_store(&kept_done, 0);
+    lio_loop *loop;
+    lc_thread server;
+    uint16_t port = serve_with_limit(&loop, first_limit, read_once_timed, &server);
+    TEST_REQUIRE_NEQ(port, 0);
+    lc_result a = lc_socket_connect_to(127, 0, 0, 1, port);
+    TEST_REQUIRE_OK(a);
+    TEST_REQUIRE(wait_at_most(&kept_started, 1, 2000));
+    lc_time_sleep_milliseconds(50);   /* A's read waits, with its deadline, or none */
+    TEST_REQUIRE_OK(lio_loop_set_idle_limit(loop, IDLE_MS));
+    lc_result b = lc_socket_connect_to(127, 0, 0, 1, port);
+    TEST_REQUIRE_OK(b);
+    TEST_REQUIRE(wait_at_most(&kept_started, 2, 2000));
+
+    bool b_done = wait_at_most(&kept_done, 1, IDLE_MS + IDLE_SLACK + 500);
+    TEST_ASSERT(b_done);
+    TEST_ASSERT_EQ(kept_results[1], -LC_ERR_TIMEDOUT);
+    TEST_ASSERT(kept_took[1] >= (int64_t)IDLE_MS * NS_PER_MS);
+    TEST_ASSERT(kept_took[1] < (int64_t)(IDLE_MS + IDLE_SLACK) * NS_PER_MS);
+    lc_time_sleep_milliseconds(IDLE_MS);   /* A, past the new limit, still waits */
+    TEST_ASSERT_EQ(atomic_load(&kept_done), 1);
+    TEST_REQUIRE_OK(lc_socket_send((int32_t)a.value, "a", 1));
+    TEST_ASSERT(wait_at_most(&kept_done, 2, 2000));
+    TEST_ASSERT_EQ(kept_results[0], 1);
+    TEST_ASSERT(kept_took[0] >= (int64_t)2 * IDLE_MS * NS_PER_MS);
+
+    lc_socket_close((int32_t)a.value);
+    lc_socket_close((int32_t)b.value);
+    stop_and_join(loop, &server);
+    lio_loop_destroy(loop);
+}
+
+static void test_lightio_a_wait_keeps_the_limit_it_began_with(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    check_a_wait_keeps_its_limit(LIO_NO_IDLE_LIMIT);
+    check_a_wait_keeps_its_limit(5000);
+}
+
+/* ===== lio_loop_run_threaded gives its workers the limit =====
+ *
+ * The loop's limit, IDLE_MS, is each worker's: a client that connects and
+ * sends nothing gets its connection closed soon after it, as its
+ * handler's read times out and the handler returns.
+ */
+
+static _Atomic(int32_t) worker_read_result = 1;
+
+static void read_once(lio_stream *stream) {
+    char byte;
+    atomic_store(&worker_read_result, lio_read(stream, &byte, 1));
+}
+
+static void test_lightio_threaded_workers_take_the_idle_limit(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    lio_loop *loop = lio_loop_create();
+    TEST_REQUIRE_NOT_NULL(loop);
+    TEST_REQUIRE_OK(lio_loop_set_idle_limit(loop, IDLE_MS));
+    int32_t listener = next_fd();
+    TEST_REQUIRE_OK(lio_tcp_serve(loop, 0, read_once));
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    TEST_REQUIRE(lc_kernel_getsockname(listener, &bound, &bound_length) == 0);
+
+    static threaded_run run;
+    run.loop = loop;
+    run.workers = 2;
+    atomic_store(&run.returned, 0);
+    lc_thread server;
+    TEST_REQUIRE_OK(lc_thread_create(&server, threaded_server_thread, &run));
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, lc_network_to_host_16(bound.port));
+    TEST_REQUIRE_OK(c);
+    int64_t began = lc_time_now_monotonic();
+    struct { int64_t seconds, microseconds; } wait = { 2, 0 };
+    TEST_REQUIRE_OK(lc_socket_set_option((int32_t)c.value, LC_SOL_SOCKET, SO_RCVTIMEO_OPT, &wait, sizeof wait));
+    char byte;
+    lc_result end = rebind_receive((int32_t)c.value, &byte, 1);
+    int64_t took = lc_time_now_monotonic() - began;
+    TEST_ASSERT_OK(end);
+    TEST_ASSERT_EQ(end.value, (int64_t)0);   /* closed, not timed out here */
+    TEST_ASSERT(took >= (int64_t)IDLE_MS * NS_PER_MS);
+    TEST_ASSERT(took < (int64_t)(IDLE_MS + IDLE_SLACK) * NS_PER_MS);
+    TEST_ASSERT_EQ(atomic_load(&worker_read_result), -LC_ERR_TIMEDOUT);
+
+    lc_socket_close((int32_t)c.value);
+    lio_loop_stop(loop);
+    for (int i = 0; i < 500 && !atomic_load(&run.returned); i++) lc_time_sleep_milliseconds(10);
+    TEST_REQUIRE(atomic_load(&run.returned));
+    lc_thread_join(&server);
+    TEST_ASSERT_OK(run.result);
+    lio_loop_destroy(loop);
+}
+
+/* ===== A late cancel does not touch the next request =====
+ *
+ * The loop cancels a request past its limit by the request's tag, its
+ * slot and its generation, and takes a cancel's completion as its
+ * request's only while the slot waits for that request. Here the cancels
+ * come late, after their requests completed: LATE_READERS handlers each
+ * wait in lio_read, under a limit of LATE_IDLE_MS, and one more handler,
+ * the blocker, busies the loop's thread from before the first deadline to
+ * after the last. Meanwhile each reader's client sends a byte, which the
+ * kernel completes the reader's read with, and the loop does not reap.
+ * Once the blocker returns, the loop finds every read past its deadline,
+ * still waiting by its own account, and cancels each: each cancel finds
+ * its request completed, and as a wait reaps 64 completions at most, many
+ * cancels' completions, about half here, come after their reader has
+ * resumed and begun its next read. Each reader's first read must give its byte, not a timeout.
+ * Its next read must be untouched by the late cancel: for the even
+ * readers, whose clients send a second byte LATE_IDLE_MS / 2 later, it
+ * gives that byte; for the odd, whose clients send nothing more, it times
+ * out, after LATE_IDLE_MS or more.
+ */
+
+#define LATE_READERS  200
+#define LATE_IDLE_MS  1000
+#define LATE_BLOCKER  0xFF   /* the blocker's byte; a reader's is its index */
+
+static _Atomic(int32_t) late_started, late_first_done, late_second_done, late_strays;
+static _Atomic(int32_t) late_blocking, late_release;
+static _Atomic(int64_t) late_first_began;
+static int32_t late_first[LATE_READERS], late_second[LATE_READERS];
+static int64_t late_second_took[LATE_READERS];
+
+static void late_reader(lio_stream *stream) {
+    int64_t began = lc_time_now_monotonic();
+    if (atomic_fetch_add(&late_started, 1) == 0) atomic_store(&late_first_began, began);
+    uint8_t byte;
+    int32_t got = lio_read(stream, &byte, 1);
+    if (got == 1 && byte == LATE_BLOCKER) {
+        atomic_store(&late_blocking, 1);
+        int64_t until = lc_time_now_monotonic() + 3000 * (int64_t)NS_PER_MS;
+        while (!atomic_load(&late_release) && lc_time_now_monotonic() < until) { }
+        return;
+    }
+    if (got != 1 || byte >= LATE_READERS) {
+        atomic_fetch_add(&late_strays, 1);
+        return;
+    }
+    late_first[byte] = got;
+    atomic_fetch_add(&late_first_done, 1);
+    began = lc_time_now_monotonic();
+    uint8_t second;
+    late_second[byte] = lio_read(stream, &second, 1);
+    late_second_took[byte] = lc_time_now_monotonic() - began;
+    atomic_fetch_add(&late_second_done, 1);
+}
+
+static int32_t late_clients[LATE_READERS];
+
+static void test_lightio_a_late_cancel_does_not_touch_the_next_request(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    lio_loop *loop;
+    lc_thread server;
+    uint16_t port = serve_with_limit(&loop, LATE_IDLE_MS, late_reader, &server);
+    TEST_REQUIRE_NEQ(port, 0);
+    for (int32_t i = 0; i < LATE_READERS; i++) {
+        lc_result c = lc_socket_connect_to(127, 0, 0, 1, port);
+        TEST_REQUIRE_OK(c);
+        late_clients[i] = (int32_t)c.value;
+        if (i % 64 == 63) TEST_REQUIRE(wait_at_most(&late_started, i + 1, 2000));
+    }
+    lc_result blocker = lc_socket_connect_to(127, 0, 0, 1, port);
+    TEST_REQUIRE_OK(blocker);
+    TEST_REQUIRE(wait_at_most(&late_started, LATE_READERS + 1, 2000));
+    int64_t all_began = lc_time_now_monotonic();
+
+    /* The blocker busies the loop's thread before the first deadline */
+    uint8_t byte = LATE_BLOCKER;
+    TEST_REQUIRE_OK(lc_socket_send((int32_t)blocker.value, &byte, 1));
+    TEST_REQUIRE(wait_at_most(&late_blocking, 1, 1000));
+    int64_t blocked_after = lc_time_now_monotonic() - atomic_load(&late_first_began);
+    TEST_REQUIRE(blocked_after < (int64_t)LATE_IDLE_MS / 2 * NS_PER_MS);   /* else too slow to test */
+
+    /* Past the last deadline, each reader's byte, then the loop goes on */
+    int64_t past = all_began + (int64_t)(LATE_IDLE_MS + 100) * NS_PER_MS - lc_time_now_monotonic();
+    if (past > 0) lc_time_sleep_milliseconds(past / NS_PER_MS + 1);
+    for (int32_t i = 0; i < LATE_READERS; i++) {
+        byte = (uint8_t)i;
+        TEST_REQUIRE_OK(lc_socket_send(late_clients[i], &byte, 1));
+    }
+    lc_time_sleep_milliseconds(50);
+    atomic_store(&late_release, 1);
+    TEST_REQUIRE(wait_at_most(&late_first_done, LATE_READERS, 2000));
+
+    /* The second read: a byte for the even readers, nothing for the odd */
+    lc_time_sleep_milliseconds(LATE_IDLE_MS / 2);
+    for (int32_t i = 0; i < LATE_READERS; i += 2) {
+        byte = (uint8_t)i;
+        TEST_REQUIRE_OK(lc_socket_send(late_clients[i], &byte, 1));
+    }
+    bool all = wait_at_most(&late_second_done, LATE_READERS, LATE_IDLE_MS + 2000);
+
+    int32_t first_wrong = 0, even_wrong = 0, odd_wrong = 0, odd_early = 0;
+    for (int32_t i = 0; i < LATE_READERS; i++) {
+        if (late_first[i] != 1) first_wrong++;
+        if (i % 2 == 0 && late_second[i] != 1) even_wrong++;
+        if (i % 2 == 1 && late_second[i] != -LC_ERR_TIMEDOUT) odd_wrong++;
+        if (i % 2 == 1 && late_second_took[i] < (int64_t)LATE_IDLE_MS * NS_PER_MS) odd_early++;
+    }
+    lc_print_string(TEST_FD, "  first reads not their byte: ", 30);
+    lc_print_signed(TEST_FD, first_wrong);
+    lc_print_string(TEST_FD, ", second reads wrong: ", 22);
+    lc_print_signed(TEST_FD, even_wrong + odd_wrong);
+    lc_print_string(TEST_FD, ", timed out early: ", 19);
+    lc_print_signed(TEST_FD, odd_early);
+    lc_print_newline(TEST_FD);
+    TEST_ASSERT(all);
+    TEST_ASSERT_EQ(atomic_load(&late_strays), 0);
+    TEST_ASSERT_EQ(first_wrong, 0);
+    TEST_ASSERT_EQ(even_wrong, 0);
+    TEST_ASSERT_EQ(odd_wrong, 0);
+    TEST_ASSERT_EQ(odd_early, 0);
+
+    stop_and_join(loop, &server);
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
+    lio_loop_destroy(loop);
+}
+
+/* ===== A completion that matches nothing stops the program =====
+ *
+ * Each completion the loop reaps must be for an operation of its own: one
+ * of the loop's, by its tag, or the request a slot waits for, by the
+ * slot's index and the request's generation, or a cancel the loop made of
+ * one. Any other means the loop's state is broken, and the program stops
+ * with lc_panic, which names the case. The tests forge completions: a ring
+ * of the test's own sends the loop's ring one, with IORING_OP_MSG_RING
+ * (Linux 5.18), whose tag and result the test chooses, while a handler of
+ * a new loop waits in lio_read. That handler's is the loop's first
+ * connection, in slot 0, and its read is the slot's first request, of
+ * generation 1; the tags are laid out as src/lightio.c's LIO_KIND_* and
+ * LIO_SLOT_BITS say, which these tests follow.
+ *
+ * The cancel of an earlier request of the slot, of generation 0, is a
+ * late cancel, and touches nothing: the read goes on, and gets the byte
+ * its client sends after it, even for a result of -EALREADY, which the
+ * loop takes from a cancel of the request in flight as the kernel being in
+ * the middle of it. Each of these is a panic, in a child: a request's
+ * completion of generation 0, which is no request the slot waits for; a
+ * cancel's of generation 1, which the loop never made; one naming slot
+ * 65,535, beyond the loop's 1,024; and tags of no kind the loop makes.
+ */
+
+#define MSG_RING_OPCODE 40   /* IORING_OP_MSG_RING, <linux/io_uring.h> */
+#define FORGED_WAIT_MS  300  /* past the 100 ms src/lightio.c gives a request once its cancel completed */
+#define FORGED_REQUEST  (1ULL << 62)
+#define FORGED_CANCEL   (2ULL << 62)
+#define FORGED_GENERATION(g) ((uint64_t)(g) << 16)
+
+static int32_t forge_ring;   /* the loop's ring's fd */
+
+/* Posts a completion with tag and result into the ring forge_ring, by a
+ * ring of its own: 0 once posted, or the errno. */
+static int32_t forge(uint64_t tag, int32_t result) {
+    lc_result_ptr made = lc_async_ring_create(4);
+    if (lc_ptr_is_err(made)) return made.error;
+    lc_result staged = lc_async_submit_raw(made.value, MSG_RING_OPCODE, forge_ring, 0, (uint32_t)result,
+                                           tag, 0, 1);
+    int32_t error = staged.error;
+    if (error == 0) {
+        lc_async_result done = { 0, 0 };
+        lc_result waited = lc_async_wait_ex(made.value, &done, 1);
+        if (waited.error != 0) error = waited.error;
+        else if (waited.value != 1) error = LC_ERR_AGAIN;
+        else if (done.result < 0) error = -done.result;
+    }
+    lc_async_ring_destroy(made.value);
+    return error;
+}
+
+/* Whether IORING_OP_MSG_RING works here: a ring sends another one. */
+static bool msg_ring_works(void) {
+    lc_result_ptr target = lc_async_ring_create(4);
+    if (lc_ptr_is_err(target)) return false;
+    forge_ring = lc_async_ring_fd(target.value);
+    bool works = forge(7, 0) == 0;
+    lc_async_result got = { 0, 0 };
+    works = works && lc_async_peek(target.value, &got, 1) == 1 && got.tag == 7;
+    lc_async_ring_destroy(target.value);
+    return works;
+}
+
+static _Atomic(int32_t) forged_read_result = 1;
+
+static void read_while_forged(lio_stream *stream) {
+    atomic_store(&misuse_step, 1);
+    char byte;
+    atomic_store(&forged_read_result, lio_read(stream, &byte, 1) + 1000);   /* 1001 for its byte */
+}
+
+/* misuse_loop, waiting in read_while_forged for its client, and forge_ring
+ * its ring's fd: 0, or the step that failed. */
+static int32_t a_loop_that_waits(void) {
+    forge_ring = next_fd();   /* the ring is the first fd a loop makes */
+    int32_t failed = misuse_listen(read_while_forged);
+    if (failed != 0) return failed;
+    char kind[64];
+    if (!fd_open(forge_ring, kind, sizeof kind) ||
+        !lc_string_equal(kind, lc_string_length(kind), "anon_inode:[io_uring]", 21))
+        return MISUSE_STEP_CREATE;
+    if ((failed = misuse_run_on_a_thread()) != 0) return failed;
+    if ((failed = misuse_start_clients(1)) != 0) return failed;
+    if (!misuse_wait_step(1)) return MISUSE_STEP_TIMEOUT;
+    lc_time_sleep_milliseconds(MISUSE_IDLE_MS);   /* the read is in flight, the loop waits */
+    return 0;
+}
+
+static uint64_t forged_tag;
+static int32_t forged_result;
+
+static int32_t forge_into_a_loop_that_waits(void) {
+    int32_t failed = a_loop_that_waits();
+    if (failed != 0) return failed;
+    if (forge(forged_tag, forged_result) != 0) return MISUSE_STEP_SIGNAL;
+    lc_time_sleep_milliseconds(MISUSE_STEP_MS);   /* the loop takes it, and stops the program */
+    return MISUSE_WENT_ON;
+}
+
+static void expect_forged_panic(uint64_t tag, int32_t result, const char *case_text) {
+    forged_tag = tag;
+    forged_result = result;
+    misuse_expect_panic(forge_into_a_loop_that_waits, "lightio");
+    TEST_ASSERT(lc_string_contains(misuse_said, lc_string_length(misuse_said), case_text,
+                                   lc_string_length(case_text)));
+}
+
+static void test_lightio_completions_that_match_nothing_stop_the_program(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    if (!msg_ring_works()) TEST_SKIP("IORING_OP_MSG_RING not available: Linux 5.18 or newer");
+
+    /* A late cancel: the read goes on, and gets its byte */
+    TEST_REQUIRE_EQ(a_loop_that_waits(), 0);
+    TEST_ASSERT_EQ(forge(FORGED_CANCEL | FORGED_GENERATION(0) | 0, -LC_ERR_ALREADY), 0);
+    TEST_ASSERT_EQ(forge(FORGED_CANCEL | FORGED_GENERATION(0) | 0, 0), 0);
+    lc_time_sleep_milliseconds(FORGED_WAIT_MS);
+    TEST_ASSERT_EQ(atomic_load(&forged_read_result), 1);   /* not resumed */
+    TEST_REQUIRE(misuse_client_fds[0] >= 0);
+    TEST_REQUIRE_OK(lc_socket_send(misuse_client_fds[0], "x", 1));
+    for (int i = 0; i < 2000 && atomic_load(&forged_read_result) == 1; i++) lc_time_sleep_milliseconds(1);
+    TEST_ASSERT_EQ(atomic_load(&forged_read_result), 1001);
+    lio_loop_stop(misuse_loop);
+    lc_thread_join(&misuse_runner);
+    lio_loop_destroy(misuse_loop);
+
+    expect_forged_panic(FORGED_REQUEST | FORGED_GENERATION(0) | 0, 1, "an earlier request's");
+    expect_forged_panic(FORGED_CANCEL | FORGED_GENERATION(1) | 0, -LC_ERR_ALREADY, "has not cancelled");
+    expect_forged_panic(FORGED_REQUEST | FORGED_GENERATION(1) | 0xFFFF, 1, "names a slot beyond");
+    expect_forged_panic(0x1234, 0, "names no operation");
+    expect_forged_panic(3ULL << 62, 0, "names no operation");
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -1470,6 +2018,13 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_sleep_returns_0_once_it_has_slept);
     TEST_RUN(test_lightio_write_refuses_a_count_above_int32_max);
     TEST_RUN(test_lightio_handler_runs_a_loop_of_its_own);
+    TEST_RUN(test_lightio_idle_limit_is_set_within_its_range);
+    TEST_RUN(test_lightio_idle_read_and_write_time_out);
+    TEST_RUN(test_lightio_idle_limit_does_not_cut_a_sleep);
+    TEST_RUN(test_lightio_a_wait_keeps_the_limit_it_began_with);
+    TEST_RUN(test_lightio_threaded_workers_take_the_idle_limit);
+    TEST_RUN(test_lightio_a_late_cancel_does_not_touch_the_next_request);
+    TEST_RUN(test_lightio_completions_that_match_nothing_stop_the_program);
 
     return test_main();
 }

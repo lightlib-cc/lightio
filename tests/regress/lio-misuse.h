@@ -3,7 +3,9 @@
  * LIO-destroy-in-handler and LIO-current-slot: a misuse of lightio's API
  * that only a mistake of the program can make, and that would corrupt
  * memory if it went on, must stop the program, with an lc_panic that names
- * the call, in every build.
+ * the call, in every build. tests/test_lightio.c uses it too, for a
+ * completion that matches nothing of the loop's, whose panic names the
+ * library, "lightio".
  *
  * lc_panic prints "FILE:LINE: MESSAGE" to fd 2 and ends the process by
  * SIGABRT. misuse_expect_panic(scenario, call) runs scenario in a child

@@ -27,12 +27,19 @@
  * The limits, which are fixed:
  *   - A loop serves at most 1,024 connections at once, each with a
  *     coroutine of its own; lio_loop_run_threaded gives each worker a loop
- *     of its own, with as many.
+ *     of its own, with as many. A loop with all 1,024 accepts no more until
+ *     one ends: a connection that comes meanwhile waits in the listener's
+ *     backlog, unaccepted, as lio_tcp_serve says.
  *   - Each handler runs on a stack of its own of 64 KiB, with a guard page
  *     below it: a handler whose frames need more dies of SIGSEGV where it
  *     overflows, instead of writing into the memory below its stack.
  *   - lio_tcp_serve listens on every IPv4 address of the host, 0.0.0.0, so
  *     on every interface and not on the loopback alone, and only over IPv4.
+ * And one a program sets, the idle limit, 30 s unless it says otherwise:
+ * each lio_read, and each send of lio_write, that waits longer for the
+ * peer gives -LC_ERR_TIMEDOUT, so that a peer that sends and receives
+ * nothing cannot hold a connection, and its slot, for ever. See
+ * lio_loop_set_idle_limit.
  *
  * Misuse stops the program. A call that only a mistake of the program can
  * make, and that would corrupt memory if it went on, ends the process with
@@ -144,8 +151,9 @@ int32_t lio_loop_error(const lio_loop *loop);
  * workers. Call lio_tcp_serve() first, then this instead of lio_loop_run().
  * thread_count 0 means 4, and more than 16 means 16.
  *
- * It creates each worker's loop in the calling thread, then starts the
- * worker's thread; a worker whose loop or thread cannot be made is left out.
+ * It creates each worker's loop in the calling thread, with the loop's idle
+ * limit, then starts the worker's thread; a worker whose loop or thread
+ * cannot be made is left out.
  * Once stopped, it returns the number of workers that started in .value.
  * When none starts it returns at once, with the errno of the first that
  * failed, such as LC_ERR_MFILE for a loop or LC_ERR_AGAIN for a thread, and
@@ -174,6 +182,52 @@ int32_t lio_loop_error(const lio_loop *loop);
  * loop while it waits. */
 [[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
 
+/* --- Idle limit --- */
+
+/* The idle limit a loop starts with: 30 s. */
+#define LIO_IDLE_LIMIT_DEFAULT_MS 30000
+
+/* The longest idle limit, one day, in ms. A longer one is more likely a
+ * mistake of units, as of nanoseconds given as milliseconds, than a wait a
+ * server means; a program that means to wait for a peer for ever says so
+ * with LIO_NO_IDLE_LIMIT. */
+#define LIO_IDLE_LIMIT_MAX_MS 86400000
+
+/* The idle limit that is none: a read or send then waits for its peer for
+ * as long as the peer likes, which a program has to ask for by name. */
+#define LIO_NO_IDLE_LIMIT INT64_MAX
+
+/* Set the loop's idle limit, in milliseconds: from 1 to
+ * LIO_IDLE_LIMIT_MAX_MS, or LIO_NO_IDLE_LIMIT, which turns it off. Any
+ * other value, 0 among them, gets LC_ERR_INVAL, and the limit stays as it
+ * was. A loop starts with LIO_IDLE_LIMIT_DEFAULT_MS.
+ *
+ * A wait of a handler for its peer, a lio_read or one of the sends of a
+ * lio_write, that lasts longer than the limit is cancelled, and the call
+ * gives -LC_ERR_TIMEDOUT, as lio_read and lio_write say. Each such wait
+ * has a limit of its own, from when it began: a peer that sends or reads
+ * nothing for that long loses the wait, whatever it did before, and a
+ * handler that gives up on such a peer, by returning, gives its slot back
+ * to the loop. Each pass of the loop finds the waits past their limit, in
+ * a list ordered by when they end, so that it looks at those and one more,
+ * and not at every connection; the loop's wait for the kernel ends at the
+ * first of them, so that an idle loop wakes for nothing else. A wait is
+ * never cut before the limit has passed, and is cut soon after it, within
+ * a pass of the loop, and 100 ms more should the kernel be in the middle
+ * of the request then: its socket is then shut down. lio_sleep has a bound
+ * of its own, its time, and the idle limit does not cut it.
+ *
+ * It may be called from any thread, at any time. A wait takes the limit
+ * the loop has as the pass of the loop in which it began ends, which is
+ * before the loop waits for the kernel again, and keeps it: a change
+ * applies to the waits that begin after it, and those under way keep
+ * theirs, or none. lio_loop_run_threaded gives each worker's loop the
+ * limit the loop has as the call begins. */
+[[nodiscard]] lc_result lio_loop_set_idle_limit(lio_loop *loop, int64_t milliseconds);
+
+/* Return the loop's idle limit, in milliseconds, or LIO_NO_IDLE_LIMIT. */
+int64_t lio_loop_idle_limit(const lio_loop *loop);
+
 /* --- TCP Server --- */
 
 /* Listen on port and call handler for each connection (one coroutine each).
@@ -182,8 +236,13 @@ int32_t lio_loop_error(const lio_loop *loop);
  * of the host: any host that can reach one of its interfaces can connect.
  * Port 0 takes one the kernel picks. Its backlog is 128 connections.
  *
- * The loop keeps one accept in flight on the listener, and an accept that
- * fails is dealt with by its errno:
+ * The loop keeps one accept in flight on the listener while it has a slot
+ * free for a connection. With all 1,024 taken it has none in flight: a
+ * connection that comes then waits in the listener's backlog, neither
+ * accepted nor closed, and the loop accepts it once a handler has
+ * returned and its slot is free. A connection that finds the backlog full
+ * too waits as the kernel makes it, as its SYN is not answered and its
+ * client sends it again. An accept that fails is dealt with by its errno:
  *   - ECONNABORTED and EINTR end that try: the loop accepts again at once.
  *   - EMFILE, ENFILE, ENOBUFS and ENOMEM last until an fd or memory is
  *     freed: the loop waits before it tries again, with an IORING_OP_TIMEOUT
@@ -225,7 +284,11 @@ int32_t lio_loop_error(const lio_loop *loop);
  * handler returned is its slot's, which a later connection takes, and in
  * the handler of that connection it is that handler's own stream. */
 
-/* Read up to count bytes. Returns bytes read, 0 on EOF, negative on error. */
+/* Read up to count bytes. Returns bytes read, 0 on EOF, negative on error.
+ * A read that waits for the peer longer than the loop's idle limit gives
+ * -LC_ERR_TIMEDOUT, and has read nothing: what the peer sends after it is
+ * there for the next read, unless the loop had to shut the socket down, as
+ * lio_loop_set_idle_limit says. */
 int32_t lio_read(lio_stream *stream, void *buf, uint32_t count);
 
 /* Write count bytes, of at most INT32_MAX: a larger count gets -EINVAL, and
@@ -238,7 +301,10 @@ int32_t lio_read(lio_stream *stream, void *buf, uint32_t count);
  * that has gone to the socket is the kernel's to send, which a reset of
  * the connection can still stop before the peer gets it. A peer that has
  * closed gives -EPIPE or -ECONNRESET, not a SIGPIPE: it is a send with
- * MSG_NOSIGNAL. */
+ * MSG_NOSIGNAL. Each send waits for the peer to make room, as it reads,
+ * within the loop's idle limit: one that waits longer fails with
+ * -LC_ERR_TIMEDOUT, so that the write gives that, or the count sent before
+ * it, as for any error. */
 int32_t lio_write(lio_stream *stream, const void *buf, uint32_t count);
 
 /* Close the stream. */
@@ -255,7 +321,8 @@ int32_t lio_stream_fd(const lio_stream *stream);
  * queue stays full, gets the submission's error, negative, at once, and a
  * timeout the kernel refuses gets the kernel's. None of them has slept: a
  * loop that sleeps until something changes stops on the error, rather
- * than spin. */
+ * than spin. The time is the sleep's bound: the loop's idle limit, which
+ * is for waits for the peer, does not cut it. */
 int32_t lio_sleep(lio_stream *stream, int64_t milliseconds);
 
 #endif /* LIGHTIO_H */

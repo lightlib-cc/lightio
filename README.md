@@ -28,6 +28,7 @@ int main(void) {
 | `lio_tcp_serve`                                                    | Listen on a port and run the handler, in a coroutine of its own, for each connection      |
 | `lio_loop_run`, `lio_loop_run_threaded`                            | Run the loop on this thread, or on that many workers, each with a loop of its own         |
 | `lio_loop_stop`, `lio_loop_error`                                  | Stop a run, from any thread or a signal handler; why a run ended early                    |
+| `lio_loop_set_idle_limit`, `lio_loop_idle_limit`                   | How long a read or a send waits for its peer, 30 s unless set, or `LIO_NO_IDLE_LIMIT`     |
 | `lio_read`, `lio_write`, `lio_sleep`, `lio_close`, `lio_stream_fd` | A connection's I/O, from its handler                                                      |
 | `lio_loop_destroy`                                                 | Cancel what is in flight, close every connection and free the loop                        |
 
