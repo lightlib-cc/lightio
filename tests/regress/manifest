@@ -29,13 +29,22 @@
 # Format: one "id state" pair per line, "#" starts a comment. An id has only
 # letters, digits and dashes.
 #
-# lio-1 and lio-5 share tests/regress/lio-stop.h. Each program that runs a
-# loop needs io_uring and skips, saying why, where the kernel has none.
+# lio-1 and lio-5 share tests/regress/lio-stop.h, and LIO-foreign-task,
+# LIO-reentrant-run, LIO-destroy-in-handler and LIO-current-slot, whose
+# tests are death tests, share tests/regress/lio-misuse.h. Each program
+# that runs a loop needs io_uring and skips, saying why, where the kernel
+# has none.
 # lio-4's and xm-destroy-inflight-unmap's fault-rule tests are compiled only
 # in ./configure faultinject.
 
 LIO-coro-stack-align    gating
+LIO-current-slot        gating
+LIO-destroy-in-handler  gating
+LIO-foreign-task        gating
+LIO-reentrant-run       gating
 LIO-shutdown-leak       gating
+LIO-sleep-silent        gating
+LIO-write-partial       gating
 NET-no-cloexec          gating
 NET-uring-sigpipe       gating
 lio-1                   gating

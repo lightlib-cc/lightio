@@ -1,4 +1,5 @@
 #include <lightio/lightio.h>
+#include <lightc/assert.h>
 #include <lightc/async.h>
 #include <lightc/coroutine.h>
 #include <lightc/event.h>
@@ -16,6 +17,8 @@
  * Constants
  * ======================================================================== */
 
+/* The limits <lightio/lightio.h> states: the connections a loop serves at
+ * once, and each handler's stack, above a guard page. */
 #define LIO_MAX_SLOTS     1024
 #define LIO_STACK_SIZE    (64 * 1024)   /* 64 KiB per coroutine */
 #define LIO_RING_SIZE     512
@@ -95,8 +98,18 @@ struct lio_loop {
     lc_coroutine_context main_context;   /* event loop's saved context */
 
     lio_slot             slots[LIO_MAX_SLOTS];
-    int32_t              current_slot;   /* which coroutine is running (-1 = event loop) */
+    /* The slot whose coroutine runs, from the switch into it to the switch
+     * back, or -1 while the loop's own code runs: the check of every call
+     * a handler makes with its stream rests on it (lio_handler_slot). */
+    int32_t              current_slot;
     uint32_t             active_count;   /* number of active coroutines */
+
+    /* Whether a run of the loop is going, of lio_loop_run or
+     * lio_loop_run_threaded: set as it starts and cleared as it returns, so
+     * that a second run of the loop, or a destroy, while it goes is refused
+     * with lc_panic. Atomic, so that two threads that start a run of the
+     * loop at once cannot both take it. */
+    _Atomic(bool)        running;
 
     /* Stopping. lio_loop_stop sets stop_requested and writes wake_fd, an
      * eventfd, and touches nothing else of the loop: it may run on any
@@ -408,6 +421,7 @@ lc_result_ptr lio_loop_create_ex(void) {
 
     loop->current_slot  = -1;
     loop->active_count  = 0;
+    atomic_init(&loop->running, false);
     loop->server_fd     = -1;
     loop->accept_handler = NULL;
 
@@ -432,6 +446,21 @@ lio_loop *lio_loop_create(void) {
 
 static bool lio_loop_teardown(lio_loop *loop);
 
+/* Whether a destroy of `loop` here is made from inside its run, or while
+ * it goes: then the destroy would unmap the stack of the handler that
+ * calls it, or free the loop under the run, and it is refused. In the
+ * process that made the loop, that is whenever a run is going. In a child
+ * of fork, whose copy of the loop says that a run was going in the parent
+ * as the child was forked, it is when the child was forked from inside
+ * that run, as from a handler: its thread's current loop is then the
+ * loop, and the child runs on the copy of a stack the teardown unmaps. A
+ * child forked by another thread has no run of the loop, and may destroy
+ * its copy, as the header says. */
+static bool lio_destroy_from_inside(lio_loop *loop) {
+    if (!atomic_load(&loop->running)) return false;
+    return lc_kernel_get_process_id() == loop->pid || get_current_loop() == loop;
+}
+
 /* The teardown first, which leaves nothing in flight on the ring, then the
  * listener, which no accept holds any more, so that its port is free once
  * this returns, then the eventfd. The loop's memory stays when the
@@ -439,6 +468,9 @@ static bool lio_loop_teardown(lio_loop *loop);
  * it. */
 void lio_loop_destroy(lio_loop *loop) {
     if (!loop) return;
+    if (lio_destroy_from_inside(loop))
+        lc_panic("lio_loop_destroy: the loop's run is going: a loop is destroyed once its run "
+                 "has returned, not from a handler or another thread while it runs");
     bool may_free = lio_loop_teardown(loop);
     if (loop->server_fd >= 0) lc_kernel_close_file(loop->server_fd);
     lc_kernel_close_file(loop->wake_fd);
@@ -602,7 +634,18 @@ static void lio_backoff_disarm(lio_loop *loop) {
     }
 }
 
+/* Take the loop for a run, of lio_loop_run or lio_loop_run_threaded, or
+ * panic with `misuse`, which names the call: a second run of a loop whose
+ * run is going, from one of its handlers or from another thread, would
+ * save its context over the first's, and that one would go on in a dead
+ * frame. */
+static void lio_run_begin(lio_loop *loop, const char *misuse) {
+    if (atomic_exchange(&loop->running, true)) lc_panic(misuse);
+}
+
 void lio_loop_run(lio_loop *loop) {
+    lio_run_begin(loop, "lio_loop_run: the loop's run is going already: a loop runs once at a "
+                        "time, not again from one of its handlers or from another thread");
     loop->error = 0;
     /* The thread's current loop, for the trampoline of each connection the
      * run starts, and the one it had, given back as the run returns. */
@@ -625,6 +668,7 @@ void lio_loop_run(lio_loop *loop) {
                 loop->current_slot = i;
                 loop->slots[i].state = SLOT_RUNNING;
                 lc_coroutine_switch(&loop->main_context, &loop->slots[i].context);
+                loop->current_slot = -1;   /* no handler runs until the next switch */
 
                 /* Back from coroutine — it either yielded (WAITING) or finished */
                 if (loop->slots[i].state == SLOT_FINISHED) {
@@ -693,6 +737,7 @@ void lio_loop_run(lio_loop *loop) {
     if (stopped) atomic_store(&loop->stop_requested, false);
 
     set_current_loop(outer);
+    atomic_store(&loop->running, false);
 }
 
 /* ========================================================================
@@ -1003,60 +1048,101 @@ static bool lio_try_submit_write(lio_loop *loop, int32_t fd, const void *buf,
     return true;
 }
 
+/* The slot of the handler that makes a call with stream, which must be the
+ * stream the loop gave that handler, while it runs: the running slot's.
+ * Anything else is the program's misuse, stopped with lc_panic and
+ * `misuse`, which names the call, as
+ * going on would corrupt memory: a call with another handler's stream
+ * would save the caller's context over that handler's, and both would be
+ * lost; one outside every handler, as from another thread or a signal
+ * handler, would switch into the loop's saved context from a frame that is
+ * not a coroutine's; and a stream kept after its handler has returned is
+ * its slot's, which a later connection takes. So the thread's current loop
+ * must be the stream's, which it is only on the thread that runs that
+ * loop, and the slot whose coroutine runs, current_slot, must be the
+ * stream's: -1 while the loop's own code runs, as a signal handler on its
+ * thread would find it. The loop is read only once it is known to be this
+ * thread's current one, so a stale stream from another loop reads nothing
+ * of it. A stream kept after its handler returned and used by the handler
+ * of its slot's next connection is that handler's own stream, and goes
+ * unseen. */
+static lio_slot *lio_handler_slot(const lio_stream *stream, const char *misuse) {
+    lio_loop *loop = stream != NULL ? stream->loop : NULL;
+    if (loop == NULL || loop != get_current_loop()) lc_panic(misuse);
+    int32_t running = loop->current_slot;
+    if (running < 0 || stream != &loop->slots[running].stream) lc_panic(misuse);
+    return &loop->slots[running];
+}
+
+/* The message of lio_handler_slot's panic, for the call `name` */
+#define LIO_NOT_ITS_STREAM(name)                                                    \
+    name ": not the stream of the handler that runs: a stream is used by its own " \
+         "handler, while it runs, and not after it has returned"
+
 int32_t lio_read(lio_stream *stream, void *buf, uint32_t count) {
+    lio_slot *s    = lio_handler_slot(stream, LIO_NOT_ITS_STREAM("lio_read"));
     lio_loop *loop = stream->loop;
-    int32_t slot   = stream->slot;
 
     /* Submit read to io_uring (offset -1 = current position / no offset) */
     int32_t err = 0;
-    if (!lio_try_submit_read(loop, stream->fd, buf, count, (uint32_t)slot, &err)) {
+    if (!lio_try_submit_read(loop, stream->fd, buf, count, (uint32_t)stream->slot, &err)) {
         return err;  /* fail fast rather than suspend forever */
     }
 
     /* Suspend this coroutine */
-    loop->slots[slot].state = SLOT_WAITING;
-    lc_coroutine_switch(&loop->slots[slot].context, &loop->main_context);
+    s->state = SLOT_WAITING;
+    lc_coroutine_switch(&s->context, &loop->main_context);
 
     /* Resumed — return the result */
-    return loop->slots[slot].pending_result;
+    return s->pending_result;
 }
 
+/* Send until every byte has gone, or a send fails. Its return is an
+ * int32_t, so a count above INT32_MAX is refused before anything is sent:
+ * a write of all of it would return a negative number. A send that fails
+ * after some bytes went, or that cannot be queued then, ends the write
+ * with their count, as the header says: the count is what the API can
+ * report, and the error comes back to the next write, if it lasts. */
 int32_t lio_write(lio_stream *stream, const void *buf, uint32_t count) {
+    lio_slot *s    = lio_handler_slot(stream, LIO_NOT_ITS_STREAM("lio_write"));
+    lio_loop *loop = stream->loop;
+    if (count > INT32_MAX) return -LC_ERR_INVAL;
     uint32_t written = 0;
 
     while (written < count) {
-        lio_loop *loop = stream->loop;
-        int32_t slot   = stream->slot;
-
         int32_t err = 0;
         if (!lio_try_submit_write(loop, stream->fd,
                                   (const uint8_t *)buf + written,
-                                  count - written, (uint32_t)slot, &err)) {
+                                  count - written, (uint32_t)stream->slot, &err)) {
             /* Nothing was queued; report the error rather than hang. If some
              * bytes were already written, return that partial count instead. */
             return written > 0 ? (int32_t)written : err;
         }
 
-        loop->slots[slot].state = SLOT_WAITING;
-        lc_coroutine_switch(&loop->slots[slot].context, &loop->main_context);
+        s->state = SLOT_WAITING;
+        lc_coroutine_switch(&s->context, &loop->main_context);
 
-        int32_t result = loop->slots[slot].pending_result;
-        if (result <= 0) return result;  /* error or EOF */
+        /* An error, or a send that took nothing, ends the write: with the
+         * count already sent, when there is one, else with what it gave */
+        int32_t result = s->pending_result;
+        if (result <= 0) return written > 0 ? (int32_t)written : result;
         written += (uint32_t)result;
     }
     return (int32_t)written;
 }
 
 void lio_close(lio_stream *stream) {
+    lio_slot *s = lio_handler_slot(stream, LIO_NOT_ITS_STREAM("lio_close"));
     if (stream->fd >= 0) {
         lc_kernel_close_file(stream->fd);
         stream->fd = -1;
         /* Also update the slot's fd so the event loop doesn't double-close */
-        stream->loop->slots[stream->slot].fd = -1;
+        s->fd = -1;
     }
 }
 
 int32_t lio_stream_fd(const lio_stream *stream) {
+    (void)lio_handler_slot(stream, LIO_NOT_ITS_STREAM("lio_stream_fd"));
     return stream->fd;
 }
 
@@ -1064,9 +1150,16 @@ int32_t lio_stream_fd(const lio_stream *stream) {
  * Public API: Timer
  * ======================================================================== */
 
-void lio_sleep(lio_stream *stream, int64_t milliseconds) {
+/* A negative time is refused before anything is queued: the kernel would
+ * refuse its timespec, and the sleep would return at once. A timeout that
+ * cannot be queued, the submission queue being full after a flush, gives
+ * that error instead of a sleep of no time, which a caller's loop around
+ * the sleep would make a spin. */
+int32_t lio_sleep(lio_stream *stream, int64_t milliseconds) {
+    lio_slot *s    = lio_handler_slot(stream, LIO_NOT_ITS_STREAM("lio_sleep"));
     lio_loop *loop = stream->loop;
     int32_t slot   = stream->slot;
+    if (milliseconds < 0) return -LC_ERR_INVAL;
 
     /* Set up timeout spec */
     loop->timeout_specs[slot].tv_sec  = milliseconds / 1000;
@@ -1091,14 +1184,18 @@ void lio_sleep(lio_stream *stream, int64_t milliseconds) {
         sr = lc_async_submit_raw(loop->ring, LIO_IORING_OP_TIMEOUT, -1,
                                  (uint64_t)(uintptr_t)&loop->timeout_specs[slot],
                                  1, 0, 0, (uint64_t)slot);
-        /* If the timeout still can't be queued, no completion will wake us.
-         * Return immediately (a zero-length sleep) rather than block forever. */
-        if (lc_is_err(sr)) return;
+        /* If the timeout still can't be queued, no completion will wake us:
+         * say so, rather than block forever or return as if it had slept */
+        if (lc_is_err(sr)) return -(int32_t)sr.error;
     }
 
-    loop->slots[slot].state = SLOT_WAITING;
-    lc_coroutine_switch(&loop->slots[slot].context, &loop->main_context);
-    /* Resumed after timeout */
+    s->state = SLOT_WAITING;
+    lc_coroutine_switch(&s->context, &loop->main_context);
+
+    /* Resumed after timeout: -ETIME is the time run out, and any other
+     * error the kernel's refusal of the timeout */
+    int32_t got = s->pending_result;
+    return got < 0 && got != -LC_ERR_TIME ? got : 0;
 }
 
 /* ========================================================================
@@ -1148,7 +1245,21 @@ static int32_t lio_worker_thread(void *arg) {
     return 0;
 }
 
+static lc_result lio_run_threaded(lio_loop *loop, uint32_t thread_count);
+
+/* The run of the caller's loop, which it waits in, is taken as
+ * lio_loop_run takes it, so that neither runs the loop while the other
+ * does, and a destroy is refused meanwhile. */
 lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count) {
+    lio_run_begin(loop, "lio_loop_run_threaded: the loop's run is going already: a loop runs "
+                        "once at a time, not again from one of its handlers or from another "
+                        "thread");
+    lc_result result = lio_run_threaded(loop, thread_count);
+    atomic_store(&loop->running, false);
+    return result;
+}
+
+static lc_result lio_run_threaded(lio_loop *loop, uint32_t thread_count) {
     /* Without a listener a worker would accept on fd -1 and re-arm the
      * failed accept for ever, at full CPU; lio_loop_run returns at once.
      * A loop that dropped its listener's number gives the errno that made

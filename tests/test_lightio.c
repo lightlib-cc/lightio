@@ -1,7 +1,7 @@
 /*
  * test_lightio.c — tests for the lightio async event loop.
  *
- * lightio needs io_uring (Linux 5.10+); if it is unavailable every test
+ * lightio needs io_uring (Linux 6.1 or newer); if it is unavailable every test
  * that runs a loop skips, as in test_async. These exercise the accept -> coroutine ->
  * lio_read/lio_write -> completion -> slot-cleanup path end to end (previously
  * untested), which is exactly the path the H4 submission-handling and
@@ -24,7 +24,7 @@
 
 /* Set by main's probe; without io_uring each test skips. */
 static bool io_uring_available;
-#define NO_IO_URING "io_uring not available (Linux 5.10+ required)"
+#define NO_IO_URING "io_uring not available (Linux 6.1 or newer required)"
 
 /* ===== Echo handler + server thread ===== */
 
@@ -1210,6 +1210,236 @@ static void test_lightio_loop_create_without_io_uring(void) {
     }
 }
 
+/* ===== lio_sleep returns 0 once it has slept =====
+ *
+ * A sleep of 30 ms returns 0, no sooner than 30 ms after it began, and a
+ * sleep of 0 ms returns 0 too. tests/regress/LIO-sleep-silent checks the
+ * errors: -EINVAL for a negative time, and the submission's error for a
+ * timeout that cannot be queued. It runs in a child under a watchdog of
+ * 5 s, which exits with 0, or with the step that failed.
+ */
+
+static lio_loop *sleep_loop;
+static int32_t slept_result = 1, slept_zero_result = 1;
+static int64_t slept_ns;
+static _Atomic(int32_t) slept;
+
+static void sleep_then_say(lio_stream *stream) {
+    int64_t start = lc_time_now_monotonic();
+    slept_result = lio_sleep(stream, 30);
+    slept_ns = lc_time_now_monotonic() - start;
+    slept_zero_result = lio_sleep(stream, 0);
+    atomic_store(&slept, 1);
+}
+
+static int32_t run_sleep_loop(void *arg) {
+    (void)arg;
+    lio_loop_run(sleep_loop);
+    return 0;
+}
+
+static int32_t sleep_returns_0(void) {
+    sleep_loop = lio_loop_create();
+    if (!sleep_loop) return 10;
+    int32_t listener = next_fd();
+    if (listener < 0 || lc_is_err(lio_tcp_serve(sleep_loop, 0, sleep_then_say))) return 11;
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) return 12;
+    lc_thread server;
+    if (lc_is_err(lc_thread_create(&server, run_sleep_loop, NULL))) return 13;
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, lc_network_to_host_16(bound.port));
+    if (lc_is_err(c)) return 14;
+    while (!atomic_load(&slept)) lc_time_sleep_milliseconds(1);   /* or the watchdog */
+    lc_socket_close((int32_t)c.value);
+    stop_and_join(sleep_loop, &server);
+    lio_loop_destroy(sleep_loop);
+    if (slept_result != 0) return 15;
+    if (slept_ns < 30 * 1000000) return 16;   /* it returned early */
+    if (slept_zero_result != 0) return 17;
+    return 0;
+}
+
+static void test_lightio_sleep_returns_0_once_it_has_slept(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(sleep_returns_0);
+}
+
+/* ===== lio_write refuses a count above INT32_MAX =====
+ *
+ * Its return is an int32_t, so a write of more than INT32_MAX bytes that
+ * went through would return a negative number, which reads as an errno:
+ * lio_write gives -EINVAL for such a count, and sends nothing, whatever
+ * the kernel would make of the send. (Linux 6.12's io_uring refuses a send
+ * of more than INT_MAX bytes itself, with EINVAL, where send(2) takes it.)
+ * A handler writes counts of INT32_MAX + 1 and UINT32_MAX, from a mapping
+ * of 4 GiB of zero pages that may only be read, then "ok"; each of the
+ * first two must give -EINVAL, and the client, which reads nothing until
+ * the handler is done, must get "ok" and nothing else. It runs in a child
+ * under a watchdog of 5 s, which exits with 0, or with the step that
+ * failed.
+ */
+
+#define MAP_NORESERVE_FLAG 0x4000   /* <linux/mman.h>, as on both arches */
+#define SO_RCVTIMEO_OPT    20       /* asm-generic, as on both arches */
+
+static lio_loop *big_loop;
+static const uint8_t *big_zeros;   /* UINT32_MAX + 1 bytes, read only */
+static int32_t big_results[2];
+static _Atomic(int32_t) big_done;
+
+static void write_too_much(lio_stream *stream) {
+    big_results[0] = lio_write(stream, big_zeros, (uint32_t)INT32_MAX + 1);
+    big_results[1] = lio_write(stream, big_zeros, UINT32_MAX);
+    (void)lio_write(stream, "ok", 2);
+    atomic_store(&big_done, 1);
+    char byte;
+    (void)lio_read(stream, &byte, 1);   /* until the client closes */
+}
+
+static int32_t run_big_loop(void *arg) {
+    (void)arg;
+    lio_loop_run(big_loop);
+    return 0;
+}
+
+static int32_t write_above_int32_max(void) {
+    void *mapped = lc_kernel_map_memory(NULL, (size_t)UINT32_MAX + 1, PROT_READ,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE_FLAG, -1, 0);
+    if (mapped == MAP_FAILED) return 10;
+    big_zeros = mapped;
+    big_loop = lio_loop_create();
+    if (!big_loop) return 11;
+    int32_t listener = next_fd();
+    if (listener < 0 || lc_is_err(lio_tcp_serve(big_loop, 0, write_too_much))) return 12;
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) return 13;
+    lc_thread server;
+    if (lc_is_err(lc_thread_create(&server, run_big_loop, NULL))) return 14;
+    lc_result c = lc_socket_connect_to(127, 0, 0, 1, lc_network_to_host_16(bound.port));
+    if (lc_is_err(c)) return 15;
+    int32_t client = (int32_t)c.value;
+    while (!atomic_load(&big_done)) lc_time_sleep_milliseconds(1);   /* or the watchdog */
+    if (big_results[0] != -LC_ERR_INVAL) return 16;
+    if (big_results[1] != -LC_ERR_INVAL) return 17;
+
+    /* "ok", and nothing before or after it */
+    struct { int64_t seconds, microseconds; } wait = { 0, 200000 };
+    if (lc_is_err(lc_socket_set_option(client, LC_SOL_SOCKET, SO_RCVTIMEO_OPT, &wait, sizeof wait)))
+        return 18;
+    char got[16];
+    size_t have = 0;
+    for (;;) {
+        lc_result r = lc_socket_receive(client, got + have, sizeof got - have);
+        if (lc_is_err(r) || r.value == 0) break;   /* EAGAIN once 200 ms pass with nothing */
+        have += (size_t)r.value;
+        if (have == sizeof got) break;
+    }
+    if (!lc_string_equal(got, have, "ok", 2)) return 19;
+    lc_socket_close(client);
+    stop_and_join(big_loop, &server);
+    lio_loop_destroy(big_loop);
+    return 0;
+}
+
+static void test_lightio_write_refuses_a_count_above_int32_max(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(write_above_int32_max);
+}
+
+/* ===== A handler may run a loop of its own =====
+ *
+ * Each call a handler makes with its stream checks that the stream is the
+ * one of the handler that runs, on the loop that runs on this thread,
+ * which tests/regress/LIO-foreign-task and LIO-current-slot check. A
+ * handler that runs another loop, on its own stack, makes that loop the
+ * thread's current one until its run returns, and its own loop the current
+ * one again then. Here a handler of the outer loop reads a request, makes
+ * an inner loop, and runs it until the inner loop's handler, which echoes
+ * a client of its own, stops it; then it destroys the inner loop, whose
+ * run has returned, and answers its own request. It runs in a child under
+ * a watchdog of 5 s, which exits with 0, or with the step that failed.
+ */
+
+static lio_loop *outer_loop, *inner_loop;
+static uint16_t inner_port;
+static _Atomic(int32_t) inner_echoed;   /* 1 echoed, -1 not */
+static _Atomic(int32_t) inner_failed;   /* the step of the inner loop that failed */
+
+static void echo_and_stop_inner(lio_stream *stream) {
+    char buf[16];
+    int32_t n = lio_read(stream, buf, sizeof buf);
+    if (n > 0) (void)lio_write(stream, buf, (uint32_t)n);
+    lio_loop_stop(inner_loop);
+}
+
+static int32_t inner_client(void *arg) {
+    (void)arg;
+    atomic_store(&inner_echoed, echo_once(inner_port, "inner", 5) ? 1 : -1);
+    return 0;
+}
+
+static void run_an_inner_loop(lio_stream *stream) {
+    char buf[16];
+    int32_t n = lio_read(stream, buf, sizeof buf);
+    if (n <= 0) return;
+    inner_loop = lio_loop_create();
+    int32_t listener = next_fd();
+    if (!inner_loop || listener < 0 || lc_is_err(lio_tcp_serve(inner_loop, 0, echo_and_stop_inner))) {
+        atomic_store(&inner_failed, 20);
+        return;
+    }
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) {
+        atomic_store(&inner_failed, 21);
+        return;
+    }
+    inner_port = lc_network_to_host_16(bound.port);
+    static lc_thread client;
+    if (lc_is_err(lc_thread_create(&client, inner_client, NULL))) {
+        atomic_store(&inner_failed, 22);
+        return;
+    }
+    lio_loop_run(inner_loop);   /* until its handler stops it */
+    lc_thread_join(&client);
+    if (lio_loop_error(inner_loop) != 0) atomic_store(&inner_failed, 23);
+    lio_loop_destroy(inner_loop);
+    (void)lio_write(stream, buf, (uint32_t)n);   /* the outer stream is this handler's still */
+}
+
+static int32_t run_outer_loop(void *arg) {
+    (void)arg;
+    lio_loop_run(outer_loop);
+    return 0;
+}
+
+static int32_t a_loop_of_its_own(void) {
+    outer_loop = lio_loop_create();
+    if (!outer_loop) return 10;
+    int32_t listener = next_fd();
+    if (listener < 0 || lc_is_err(lio_tcp_serve(outer_loop, 0, run_an_inner_loop))) return 11;
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    if (lc_kernel_getsockname(listener, &bound, &bound_length) != 0) return 12;
+    lc_thread server;
+    if (lc_is_err(lc_thread_create(&server, run_outer_loop, NULL))) return 13;
+    bool echoed = echo_once(lc_network_to_host_16(bound.port), "outer", 5);
+    stop_and_join(outer_loop, &server);
+    int32_t error = lio_loop_error(outer_loop);
+    lio_loop_destroy(outer_loop);
+    if (atomic_load(&inner_failed) != 0) return atomic_load(&inner_failed);
+    if (atomic_load(&inner_echoed) != 1) return 14;
+    if (!echoed) return 15;
+    return error == 0 ? 0 : 16;
+}
+
+static void test_lightio_handler_runs_a_loop_of_its_own(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    expect_returns_in_child(a_loop_of_its_own);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -1237,6 +1467,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_loop_create_with_every_key_taken);
     TEST_RUN(test_lightio_key_is_not_the_programs);
     TEST_RUN(test_lightio_loop_create_without_io_uring);
+    TEST_RUN(test_lightio_sleep_returns_0_once_it_has_slept);
+    TEST_RUN(test_lightio_write_refuses_a_count_above_int32_max);
+    TEST_RUN(test_lightio_handler_runs_a_loop_of_its_own);
 
     return test_main();
 }

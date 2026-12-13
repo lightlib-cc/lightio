@@ -19,7 +19,25 @@
  *   lio_loop *loop = lio_loop_create();
  *   lio_tcp_serve(loop, 8080, handle);
  *   lio_loop_run(loop);
- */
+ *
+ * The kernel: Linux 6.1 or newer, the oldest long-term kernel still
+ * maintained. Where there is no io_uring, or it is not allowed, no loop is
+ * made, and lio_loop_create_ex says why.
+ *
+ * The limits, which are fixed:
+ *   - A loop serves at most 1,024 connections at once, each with a
+ *     coroutine of its own; lio_loop_run_threaded gives each worker a loop
+ *     of its own, with as many.
+ *   - Each handler runs on a stack of its own of 64 KiB, with a guard page
+ *     below it: a handler whose frames need more dies of SIGSEGV where it
+ *     overflows, instead of writing into the memory below its stack.
+ *   - lio_tcp_serve listens on every IPv4 address of the host, 0.0.0.0, so
+ *     on every interface and not on the loopback alone, and only over IPv4.
+ *
+ * Misuse stops the program. A call that only a mistake of the program can
+ * make, and that would corrupt memory if it went on, ends the process with
+ * lc_panic, which prints the call's name and why, as each call below says,
+ * and does so in every build. */
 
 /* Forward declarations */
 typedef struct lio_loop lio_loop;
@@ -66,7 +84,15 @@ lio_loop *lio_loop_create(void);
  * eventfd's read is among them. In a child of fork, whose copy of the loop
  * shares the parent's ring, the requests are the parent's: there it closes
  * its copies of the fds and unmaps its copies of the stacks, and cancels
- * none. Call it from the loop's thread, or once the run has returned. */
+ * none.
+ *
+ * Call it once the loop's run, of lio_loop_run or lio_loop_run_threaded,
+ * has returned, or before any. While a run goes, a destroy is refused with
+ * lc_panic: from inside the run, as from a handler, it would unmap the
+ * stack the handler runs on, and from another thread it would free the
+ * loop under the run. So is one in a child of fork that was forked from
+ * inside the run, which runs on the copy of such a stack; one forked by
+ * another thread may destroy its copy. A NULL loop is ignored. */
 void lio_loop_destroy(lio_loop *loop);
 
 /* Run the loop until lio_loop_stop, or until io_uring fails with an error it
@@ -78,7 +104,13 @@ void lio_loop_destroy(lio_loop *loop);
  * accepting and its connections have finished, as lio_tcp_serve says. A
  * stop ends a run whose accept is backing off as soon as any other: the
  * run cancels the backoff's timeout, and returns with none in flight,
- * unless io_uring has failed. */
+ * unless io_uring has failed.
+ *
+ * A loop runs once at a time. A run of a loop whose run, of this or of
+ * lio_loop_run_threaded, is going, from one of its handlers or from
+ * another thread, is refused with lc_panic: it would save its own context
+ * over the first run's, which would go on in a dead frame. A handler may
+ * run a loop of its own, another one. */
 void lio_loop_run(lio_loop *loop);
 
 /* Ask the loop to stop, from any thread or from a signal handler. The loop's
@@ -135,12 +167,20 @@ int32_t lio_loop_error(const lio_loop *loop);
  * held before, and the listener's port binds again at once after
  * lio_loop_destroy. When a worker finds the listener's fd closed or another
  * file's, as EBADF or ENOTSOCK say, the loop drops it, as lio_tcp_serve
- * says, and a later call fails at once with that errno. */
+ * says, and a later call fails at once with that errno.
+ *
+ * It is a run of the loop, as lio_loop_run is: called on a loop whose run
+ * is going, it is refused with lc_panic, and so is lio_loop_run on the
+ * loop while it waits. */
 [[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);
 
 /* --- TCP Server --- */
 
 /* Listen on port and call handler for each connection (one coroutine each).
+ *
+ * The listener is a TCP socket over IPv4 bound to 0.0.0.0, every address
+ * of the host: any host that can reach one of its interfaces can connect.
+ * Port 0 takes one the kernel picks. Its backlog is 128 connections.
  *
  * The loop keeps one accept in flight on the listener, and an accept that
  * fails is dealt with by its errno:
@@ -175,14 +215,30 @@ int32_t lio_loop_error(const lio_loop *loop);
  * as of socket, bind and listen, when it cannot be set. */
 [[nodiscard]] lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler);
 
-/* --- Async I/O (call from within a handler coroutine) --- */
+/* --- Async I/O (call from within a handler coroutine) ---
+ *
+ * Each call below takes the stream the loop gave the handler, and only
+ * from that handler, while it runs. A call with another handler's stream,
+ * from outside every handler (as from another thread, from a signal
+ * handler, or after the run), or with a stream whose handler has returned,
+ * is refused with lc_panic, which names the call. A stream kept after its
+ * handler returned is its slot's, which a later connection takes, and in
+ * the handler of that connection it is that handler's own stream. */
 
 /* Read up to count bytes. Returns bytes read, 0 on EOF, negative on error. */
 int32_t lio_read(lio_stream *stream, void *buf, uint32_t count);
 
-/* Write count bytes. Returns bytes written or negative on error. A peer
- * that has closed gives -EPIPE or -ECONNRESET, not a SIGPIPE: it is a send
- * with MSG_NOSIGNAL. */
+/* Write count bytes, of at most INT32_MAX: a larger count gets -EINVAL, and
+ * nothing is sent. It sends until every byte has gone to the socket, and
+ * returns count. A send that fails before any byte has gone gives its
+ * error, negative. One that fails after some have gone, or a send that
+ * cannot be queued then, ends the write with the count of those bytes,
+ * fewer than count, and not with the error: the bytes after them were not
+ * sent, and a next write on the stream gets the error, if it lasts. A byte
+ * that has gone to the socket is the kernel's to send, which a reset of
+ * the connection can still stop before the peer gets it. A peer that has
+ * closed gives -EPIPE or -ECONNRESET, not a SIGPIPE: it is a send with
+ * MSG_NOSIGNAL. */
 int32_t lio_write(lio_stream *stream, const void *buf, uint32_t count);
 
 /* Close the stream. */
@@ -193,7 +249,13 @@ int32_t lio_stream_fd(const lio_stream *stream);
 
 /* --- Timer --- */
 
-/* Sleep for the given number of milliseconds. Suspends the coroutine. */
-void lio_sleep(lio_stream *stream, int64_t milliseconds);
+/* Sleep for the given number of milliseconds, 0 or more, and return 0 once
+ * they have passed. Suspends the coroutine. A negative time gets -EINVAL,
+ * at once. A timeout that cannot be queued, as when the ring's submission
+ * queue stays full, gets the submission's error, negative, at once, and a
+ * timeout the kernel refuses gets the kernel's. None of them has slept: a
+ * loop that sleeps until something changes stops on the error, rather
+ * than spin. */
+int32_t lio_sleep(lio_stream *stream, int64_t milliseconds);
 
 #endif /* LIGHTIO_H */

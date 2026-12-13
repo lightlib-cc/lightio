@@ -48,7 +48,7 @@ sh ci/abi-check.sh gcc aarch64-linux-gnu-gcc   # src/lightio_kernel.h against ea
 
 The programs link as lightc 0.2.2 links its own: static PIEs, but in tiny, which links static executables. `faultinject` builds lightc with its system call fault injection, which three tests of the regress programs need.
 
-lightio needs io_uring, Linux 5.5 or newer. Where the kernel has none, or forbids it, as under qemu-user or a seccomp filter that refuses `io_uring_setup`, `lio_loop_create_ex` says so, and the suite and most regress programs skip every test, which lightc's runner counts as a failure.
+lightio needs io_uring, on Linux 6.1 or newer, the oldest long-term kernel still maintained. Where the kernel has none, or forbids it, as under qemu-user or a seccomp filter that refuses `io_uring_setup`, `lio_loop_create_ex` says so, and the suite and most regress programs skip every test, which lightc's runner counts as a failure.
 
 A program links `liblightio.a` before `liblightc.a`, with lightc's flags, and puts lightio's `include/` before lightc's: lightc 0.2.x still has its own copy of `<lightio/lightio.h>`, and of `lightio.o` in `liblightc.a`, which 0.3.0 removes. Linked first, `liblightio.a` gives every `lio_` function, and the linker takes nothing of lightc's copy.
 
