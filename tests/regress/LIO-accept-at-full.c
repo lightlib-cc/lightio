@@ -156,6 +156,10 @@ static void test_a_connection_at_the_cap_waits_and_is_served(void) {
     say_received("  once a slot freed, it got ", got);
     TEST_ASSERT_EQ(got, 2);
     TEST_ASSERT(got == 2 && lc_string_equal(reply, 2, "ok", 2));
+    /* The handler counts its answer once lio_write returns, in a pass of
+     * the loop after the one whose send the client has already read: wait
+     * for the count, as for started */
+    TEST_ASSERT(wait_for(&answered, 1));
     TEST_ASSERT_EQ(atomic_load(&answered), 1);
     TEST_ASSERT_EQ(atomic_load(&started), SLOTS + 1);
 
