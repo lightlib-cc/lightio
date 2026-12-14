@@ -8,12 +8,10 @@
  * it from here. <lightio/lightio.h> includes this header.
  *
  * As lightc's, a tree between two releases says the last one, until the
- * next one's release commit. This tree comes before lightio's first
- * release, so it says 0.0.0, and the release commit of 0.1.0 makes it
- * 0.1.0.
+ * next one's release commit.
  */
 #define LIO_VERSION_MAJOR 0
-#define LIO_VERSION_MINOR 0
+#define LIO_VERSION_MINOR 1
 #define LIO_VERSION_PATCH 0
 
 /* The version as one integer: major * 10000 + minor * 100 + patch. */

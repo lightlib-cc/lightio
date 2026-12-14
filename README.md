@@ -38,7 +38,7 @@ int main(void) {
 
 ## Building
 
-lightio builds on lightc's public headers alone, and needs the coroutine context those give from lightc 0.2.2 (`LC_HAS_COROUTINE_CONTEXT`). `configure` finds lightc as `LIGHTC=/path`, then the submodule `lightc/`, then a sibling checkout `../lightc/`. The submodule pins a commit of lightc's `0.2.2-pre`, until v0.2.2 is tagged. `configure` configures and builds only the submodule, in lightio's mode; another tree must already have its `build/liblightc.a`.
+lightio builds on lightc's public headers alone, and needs the coroutine context those give from lightc 0.2.2 (`LC_HAS_COROUTINE_CONTEXT`). `configure` finds lightc as `LIGHTC=/path`, then the submodule `lightc/`, then a sibling checkout `../lightc/`. The submodule pins lightc v0.2.2. `configure` configures and builds only the submodule, in lightio's mode; another tree must already have its `build/liblightc.a`.
 
 ```sh
 git submodule update --init

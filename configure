@@ -166,7 +166,7 @@ fi
 # <lightc/version.h> then defines LC_HAS_COROUTINE_CONTEXT. That is asked
 # of the header, not of the version, as a tree between 0.2.1 and 0.2.2
 # says 0.2.1 until 0.2.2's release commit and may have them or not. The
-# submodule pins such a commit, of lightc's 0.2.2-pre.
+# submodule pins lightc v0.2.2.
 if ! grep -q '^#define LC_HAS_COROUTINE_CONTEXT ' "$LIGHTC/include/lightc/version.h"; then
     echo "$LIGHTC is lightc $LIGHTC_VERSION, without LC_HAS_COROUTINE_CONTEXT;"
     echo "lightio needs its public coroutine context, of lightc 0.2.2 or newer"
