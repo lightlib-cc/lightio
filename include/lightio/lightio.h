@@ -22,7 +22,8 @@
  *   lio_loop_run(loop);
  *
  * The kernel: Linux 6.1 or newer, the oldest long-term kernel still
- * maintained. Where there is no io_uring, or it is not allowed, no loop is
+ * maintained. Where there is no io_uring, or it is not allowed, or it
+ * lacks what the loop's ring is set up with, as before 6.1, no loop is
  * made, and lio_loop_create_ex says why.
  *
  * The limits, which are fixed:
@@ -72,27 +73,33 @@ lio_loop *lio_loop_create(void);
 /* Create an event loop as lio_loop_create does, and say why one cannot be
  * made, where lio_loop_create returns NULL. .error is LC_ERR_NOMEM, or the
  * errno of io_uring_setup: LC_ERR_NOSYS or LC_ERR_PERM where io_uring is
- * not available or not allowed, and LC_ERR_MFILE at the fd limit, as
- * lc_async_ring_create gives them. The eventfd can meet the fd limit too,
- * with LC_ERR_MFILE or LC_ERR_NFILE. It is LC_ERR_AGAIN when lightio's TLS
- * key could not be made, as every key was taken. */
+ * not available or not allowed, and LC_ERR_MFILE at the fd limit. It is
+ * LC_ERR_OPNOTSUPP where io_uring lacks a set-up flag of Linux 6.1's that
+ * the ring needs, or reports queues that do not fit the memory it maps for
+ * them, and the errno of mmap or madvise where the ring's queues cannot be
+ * mapped, or kept from a child of fork, as LC_ERR_NOMEM. The eventfd can
+ * meet the fd limit too, with LC_ERR_MFILE or LC_ERR_NFILE. It is
+ * LC_ERR_AGAIN when lightio's TLS key could not be made, as every key was
+ * taken. */
 [[nodiscard]] lc_result_ptr lio_loop_create_ex(void);
 
 /* Destroy the loop and free what it holds.
  *
- * Nothing it holds outlives it in the kernel. Its teardown cancels each
- * operation in flight on its ring, with IORING_OP_ASYNC_CANCEL: the accept
- * a run leaves armed, and each connection's lio_read, lio_write or
- * lio_sleep; a cancel that finds one running gets shutdown(2) on its
- * socket. It reaps them until none is in flight, then closes each
- * connection's socket, unmaps each coroutine's stack and destroys the
- * ring, then closes the listener, so that its port binds again at once,
- * and the eventfd. A handler suspended in lio_read, lio_write or lio_sleep
- * is not resumed: it never returns from the call, and what it allocated
- * stays allocated. A connection accepted meanwhile is closed unserved.
+ * Nothing it holds outlives it in the kernel. A run leaves nothing in
+ * flight on the loop's ring as it returns, as lio_loop_run says, so the
+ * destroy closes each connection's socket, unmaps each coroutine's stack
+ * and closes the ring, then closes the listener, so that its port binds
+ * again at once, and the eventfd. A handler suspended in lio_read,
+ * lio_write or lio_sleep is not resumed: it never returns from the call,
+ * and what it allocated stays allocated.
  *
- * The wait is bounded, by 1 s: a request still in flight then, or when
- * io_uring fails, gets shutdown(2) on its socket, and the stack it may
+ * What a run could not end, as when io_uring failed, the destroy cancels,
+ * with IORING_OP_ASYNC_CANCEL, and reaps until none is in flight, before
+ * it closes and unmaps anything; a cancel that finds a request running
+ * gets shutdown(2) on its socket, and a connection accepted meanwhile is
+ * closed unserved. The wait is bounded, by 1 s: a request still in flight
+ * then, or when io_uring fails, as it does for a destroy on another thread
+ * than the run's, gets shutdown(2) on its socket, and the stack it may
  * write into stays mapped, unused, as does the loop's memory if its
  * eventfd's read is among them. In a child of fork, whose copy of the loop
  * shares the parent's ring, the requests are the parent's: there it closes
@@ -118,6 +125,23 @@ void lio_loop_destroy(lio_loop *loop);
  * stop ends a run whose accept is backing off as soon as any other: the
  * run cancels the backoff's timeout, and returns with none in flight,
  * unless io_uring has failed.
+ *
+ * As it returns, the run leaves nothing in flight on the loop's ring: it
+ * cancels the accept, and each connection's lio_read, lio_write or
+ * lio_sleep, and reaps them, within 1 s. A handler suspended in one sees
+ * nothing of it: the next run makes its request again, and a sleep then
+ * waits what was left of its time, while a request that completed before
+ * its cancel keeps what it did, and its handler resumes with it at the
+ * next run, as does a connection accepted meanwhile. A request still in
+ * flight at the bound, or when io_uring fails, is left to lio_loop_destroy.
+ *
+ * The loop's ring takes the io_uring_enter calls of one thread only, the
+ * one whose run first used it. A later run on another thread, or in a
+ * child of fork, makes the loop a ring of its own before its first pass,
+ * and returns at once, with the errno lio_loop_error gives, when it
+ * cannot: an errno of the ring's set-up, as lio_loop_create_ex lists them,
+ * or LC_ERR_EXIST when the last run left requests in flight on the old
+ * one.
  *
  * A loop runs once at a time. A run of a loop whose run, of this or of
  * lio_loop_run_threaded, is going, from one of its handlers or from
@@ -219,9 +243,13 @@ int32_t lio_loop_error(const lio_loop *loop);
  * and not at every connection; the loop's wait for the kernel ends at the
  * first of them, so that an idle loop wakes for nothing else. A wait is
  * never cut before the limit has passed, and is cut soon after it, within
- * a pass of the loop, and 100 ms more should the kernel be in the middle
- * of the request then: its socket is then shut down. lio_sleep has a bound
- * of its own, its time, and the idle limit does not cut it.
+ * two passes of the loop, and 100 ms more should the kernel be in the
+ * middle of the request then: its socket is then shut down. The second
+ * pass is for what the peer sent before the loop found the wait past its
+ * limit, as while a handler kept the loop's thread busy: the kernel ends
+ * the wait with it once the loop has been to the kernel, and the wait is
+ * not cut. lio_sleep has a bound of its own, its time, and the idle limit
+ * does not cut it.
  *
  * It may be called from any thread, at any time. A wait takes the limit
  * the loop has as the pass of the loop in which it began ends, which is

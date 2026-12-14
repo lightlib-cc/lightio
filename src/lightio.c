@@ -1,6 +1,5 @@
 #include <lightio/lightio.h>
 #include <lightc/assert.h>
-#include <lightc/async.h>
 #include <lightc/coroutine.h>
 #include <lightc/event.h>
 #include <lightc/socket.h>
@@ -11,7 +10,8 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
-#include "lightio_kernel.h"  /* LIO_IORING_OP_*, LIO_SOCK_CLOEXEC, lio_timespec */
+#include "lightio_kernel.h"  /* LIO_IORING_OP_*, LIO_SOCK_CLOEXEC, LIO_MSG_NOSIGNAL, lio_timespec */
+#include "ring.h"            /* the loop's ring */
 
 /* ========================================================================
  * The ABI tag
@@ -38,7 +38,25 @@ __asm__(".globl " LIO_ABI_STRING(LIO_ABI_TAG) "\n\t"
  * once, and each handler's stack, above a guard page. */
 #define LIO_MAX_SLOTS     1024
 #define LIO_STACK_SIZE    (64 * 1024)   /* 64 KiB per coroutine */
-#define LIO_RING_SIZE     512
+
+/* The sizes of the loop's ring, from what the loop can have in flight.
+ *
+ * Completions: at most a request of each of the LIO_MAX_SLOTS slots, and
+ * a cancel of each, the idle limit's or a drain's; and the loop's own: the
+ * accept or the backoff's timeout, the eventfd's read, the tick and the
+ * drain's bound, and a cancel of each. That is 2 * 1,024 + 8, and the
+ * completion queue has the power of two above it, so that every
+ * completion has room in it. The ring stages nothing past it either.
+ *
+ * Submissions: an SQE waits in the submission queue only from its stage
+ * to the pass's enter. A pass stages a request for each handler it runs,
+ * and the loop's own; 512 are half the slots, so a pass in which more than
+ * 512 handlers make a request makes room with an enter more each 512
+ * (lio_stage), and no larger queue is mapped for passes that seldom
+ * come. */
+#define LIO_CQ_ENTRIES    4096
+#define LIO_SQ_ENTRIES    512
+_Static_assert(LIO_CQ_ENTRIES >= 2 * LIO_MAX_SLOTS + 8, "a completion for everything the loop can have in flight");
 
 /* Every operation the loop submits carries a tag, which the kernel gives
  * back with its completion, as its user_data. Bits 62 and 63 say what the
@@ -70,7 +88,7 @@ _Static_assert(LIO_MAX_SLOTS <= (1 << LIO_SLOT_BITS), "a slot's index must fit i
 #define LIO_TAG_WAKE      0xFFFFFFFEULL   /* the read of the loop's eventfd */
 #define LIO_TAG_BACKOFF   0xFFFFFFFDULL   /* the timeout before the accept's next try */
 #define LIO_TAG_CANCEL    0xFFFFFFFCULL   /* a cancel of one of the loop's own operations */
-#define LIO_TAG_TEARDOWN  0xFFFFFFFBULL   /* the timeout that bounds the teardown's wait */
+#define LIO_TAG_DRAIN     0xFFFFFFFBULL   /* the timeout that bounds a drain's wait */
 #define LIO_TAG_TICK      0xFFFFFFFAULL   /* the timeout that ends the wait at the nearest idle deadline */
 
 /* The idle limit of <lightio/lightio.h>. A cancel of a request past its
@@ -85,11 +103,12 @@ _Static_assert(LIO_MAX_SLOTS <= (1 << LIO_SLOT_BITS), "a slot's index must fit i
 #define LIO_IDLE_GRACE_MS 100
 #define LIO_IDLE_SWEEP    32
 
-/* The longest the teardown waits for what it cancelled to complete. A
- * cancel completes at once, and so does what it cancels, unless the kernel
- * is in the middle of running it; this bounds a request that ignores both
- * its cancel and a shutdown(2) of its socket. */
-#define LIO_TEARDOWN_MS   1000
+/* The longest a drain, a run's end's or the teardown's, waits for what it
+ * cancelled to complete. A cancel completes at once, and so does what it
+ * cancels, unless the kernel is in the middle of running it; this bounds a
+ * request that ignores its cancel, and for the teardown a shutdown(2) of
+ * its socket too. */
+#define LIO_DRAIN_MS      1000
 
 /* The backoff of an accept that failed for want of an fd or of memory:
  * 10 ms after the first such failure, twice as long after each next one,
@@ -114,7 +133,9 @@ typedef enum {
 #define SLOT_RUNNING  2
 #define SLOT_WAITING  3
 #define SLOT_FINISHED 4
-#define SLOT_CANCELLING 5   /* WAITING, with a cancel of its request staged: in the teardown only */
+#define SLOT_CANCELLING 5   /* WAITING, with a drain's cancel of its request staged */
+#define SLOT_PARKED   6     /* its request, cancelled by a run's end before it did anything, is made again at
+                             * the next run */
 
 /* Where a WAITING slot's request stands with the idle limit */
 #define LIO_IDLE_NONE       0   /* not past it, or not bound by it */
@@ -153,6 +174,15 @@ typedef struct {
      * LIO_SLOT_BITS. Never reset, so a new connection's first request is
      * not its slot's last one's. */
     uint64_t             generation;
+    /* That request, as its handler made it: its opcode, a receive, a send
+     * or a timeout, its buffer or timespec and its length, so that a run's
+     * end that cancels it before it did anything can make it again at the
+     * next run; and for a timeout, when it ends on the monotonic clock, in
+     * ns, or 0 when the clock could not be read. */
+    uint8_t              op;
+    uint64_t             op_addr;
+    uint32_t             op_len;
+    int64_t              op_until;
     /* By the idle limit: its request's deadline on the monotonic clock,
      * in ns, while on LIO_LIST_TIMED; the list it is on, LIO_LIST_*, and
      * its neighbours there, slot indices or -1; and LIO_IDLE_*. */
@@ -170,7 +200,12 @@ typedef struct {
 
 /* The event loop */
 struct lio_loop {
-    lc_async_ring       *ring;
+    /* The ring, src/ring.c's: set up as the loop is made, disabled, and
+     * enabled by the thread of its first run, which is then its issuer,
+     * the only thread whose enters it takes. A later run on another thread
+     * sets up a ring of its own, which it can as every run returns with
+     * nothing in flight (lio_drain). */
+    lio_ring             ring;
     lc_coroutine_context main_context;   /* event loop's saved context */
 
     lio_slot             slots[LIO_MAX_SLOTS];
@@ -179,6 +214,7 @@ struct lio_loop {
      * a handler makes with its stream rests on it (lio_handler_slot). */
     int32_t              current_slot;
     uint32_t             active_count;   /* number of active coroutines */
+    uint32_t             parked;         /* slots SLOT_PARKED */
 
     /* Whether a run of the loop is going, of lio_loop_run or
      * lio_loop_run_threaded: set as it starts and cleared as it returns, so
@@ -231,8 +267,12 @@ struct lio_loop {
      * deadline, tick_at: tick_armed is true from its submit to its
      * completion, and tick_cancelling while a cancel of it is in flight, as
      * when a nearer deadline came. tick_spec is its time, as the kernel
-     * takes it. Only the thread that runs the loop reads or writes these
-     * but idle_ms. */
+     * takes it. seen is the clock's time as the last pass that read it
+     * did, and seen_enters the ring's count of enters then; settled is a
+     * time that a pass read before an enter of the ring's, the latest the
+     * loop knows of, before which the kernel has completed what the peers
+     * sent: no deadline after it is acted on (lio_idle_pass). Only the
+     * thread that runs the loop reads or writes these but idle_ms. */
     _Atomic(int64_t)     idle_ms;
     lio_slot_list        fresh;
     lio_slot_list        timed;
@@ -240,9 +280,17 @@ struct lio_loop {
     bool                 tick_cancelling;
     int64_t              tick_at;
     lio_timespec         tick_spec;
+    int64_t              seen;
+    uint64_t             seen_enters;
+    int64_t              settled;
 
     /* The errno of the io_uring failure that stopped the loop, or 0 */
     int32_t              error;
+
+    /* For the tests, through src/ring.h: the passes of the loop's runs, and
+     * the most io_uring_enter calls one of them made */
+    uint64_t             passes;
+    uint64_t             most_enters_in_a_pass;
 
     /* The teardown, lio_loop_teardown. pid is the process that made the
      * loop, as getpid gives it: only there are the ring's requests the
@@ -250,12 +298,12 @@ struct lio_loop {
      * parent. torn_down says that the teardown has run, and keep_memory
      * that it left the eventfd's read in flight, which the kernel may yet
      * complete into wake_count, so that the loop's memory must not be
-     * freed. teardown_spec is the time of the timeout that bounds its wait,
-     * as the kernel takes it. */
+     * freed. drain_spec is the time of the timeout that bounds a drain's
+     * wait, as the kernel takes it. */
     int32_t              pid;
     bool                 torn_down;
     bool                 keep_memory;
-    lio_timespec         teardown_spec;
+    lio_timespec         drain_spec;
 };
 
 /* ========================================================================
@@ -309,17 +357,16 @@ static void set_current_loop(lio_loop *loop) {
  * Internal helpers
  * ======================================================================== */
 
-/* Stage an operation of the loop's own, at offset 0. With the queue full,
- * a flush makes room, as for a connection's read. False when the second
- * try fails too: then nothing was staged. */
+/* Stage an SQE on the loop's ring, at offset 0, for the pass's enter.
+ * With the submission queue full, an enter submits what is staged, to make
+ * room, and the stage is tried again: the one case in which a pass enters
+ * the kernel more than once. False when the second try fails too, as when
+ * the kernel refuses what is queued: then nothing was staged. */
 static bool lio_stage(lio_loop *loop, uint8_t opcode, int32_t fd, uint64_t addr,
                       uint32_t len, uint32_t op_flags, uint64_t tag) {
-    lc_result r = lc_async_submit_raw(loop->ring, opcode, fd, addr, len, 0, op_flags, tag);
-    if (lc_is_err(r)) {
-        lc_async_flush(loop->ring);
-        r = lc_async_submit_raw(loop->ring, opcode, fd, addr, len, 0, op_flags, tag);
-    }
-    return lc_is_ok(r);
+    if (lio_ring_stage(&loop->ring, opcode, fd, addr, len, op_flags, tag)) return true;
+    (void)lio_ring_submit(&loop->ring);
+    return lio_ring_stage(&loop->ring, opcode, fd, addr, len, op_flags, tag);
 }
 
 /* Queue an accept on the loop's server socket. Its op flags are accept4's:
@@ -362,13 +409,27 @@ static int32_t lio_tag_slot(uint64_t tag, const char *no_slot) {
     return (int32_t)index;
 }
 
-/* The tag of the next request of `slot`, whose handler is about to make
- * one: of the slot's next generation, with no idle cancel of it yet. */
-static uint64_t lio_next_request(lio_loop *loop, int32_t slot) {
+/* The next request of `slot`, whose handler, or a run that makes a parked
+ * request again, is about to make one: of the slot's next generation, with
+ * no idle cancel of it yet. */
+static void lio_next_request(lio_loop *loop, int32_t slot) {
     lio_slot *s = &loop->slots[slot];
     s->generation = (s->generation + 1) & LIO_GENERATION_MASK;
     s->idle = LIO_IDLE_NONE;
-    return lio_tag(LIO_KIND_REQUEST, slot, s->generation);
+}
+
+/* Stage the request `slot` waits for, as the slot says its handler made
+ * it, with the tag of its generation: a receive, a send, with
+ * MSG_NOSIGNAL, or a timeout, of len 1, off 0 and no flags, a relative one
+ * that no count of completions ends, which completes with -ETIME. 0, or
+ * LC_ERR_AGAIN when it could not be staged, even after a submit: then
+ * nothing was staged, and no completion will come for it. */
+static int32_t lio_stage_request(lio_loop *loop, int32_t slot) {
+    lio_slot *s = &loop->slots[slot];
+    uint64_t tag = lio_tag(LIO_KIND_REQUEST, slot, s->generation);
+    bool timeout = s->op == LIO_IORING_OP_TIMEOUT;
+    uint32_t op_flags = s->op == LIO_IORING_OP_SEND ? LIO_MSG_NOSIGNAL : 0;
+    return lio_stage(loop, s->op, timeout ? -1 : s->fd, s->op_addr, s->op_len, op_flags, tag) ? 0 : LC_ERR_AGAIN;
 }
 
 /* Cancel the request `slot` waits for, by its tag, with a cancel whose own
@@ -438,6 +499,8 @@ static bool lio_accepting(const lio_loop *loop) {
 /* What an accept that failed with `error` leaves the loop to do:
  *   - ECONNABORTED and EINTR end that one try, as the connection it was
  *     taking went away or a signal came: the accept is armed again at once.
+ *     So does ECANCELED, of the loop's own cancel as its run ended: the
+ *     next run arms it again.
  *   - EINVAL, EBADF and ENOTSOCK are the listener's own: it no longer
  *     listens, as after shutdown(2), or its fd is closed, or is no socket,
  *     as after a dup2 of another file onto it. Each would come back at once
@@ -453,6 +516,7 @@ static lio_accept_state lio_accept_failed(int32_t error) {
     switch (error) {
     case LC_ERR_CONNABORTED:
     case LC_ERR_INTR:
+    case LC_ERR_CANCELED:
         return LIO_ACCEPT_IDLE;
     case LC_ERR_INVAL:
     case LC_ERR_BADF:
@@ -475,12 +539,13 @@ static bool lio_listener_lost(int32_t error) {
 
 /* Arm what accepting needs next, before the loop waits: the accept, or the
  * backoff's timeout, as accept_state says. Each is staged here and goes to
- * the kernel with the flush after; one that cannot be staged leaves the
+ * the kernel with the pass's enter; one that cannot be staged leaves the
  * state as it was, and the next pass tries again, as lio_wake_arm does.
  * The loop arms them only in a pass that saw no stop, as it did the
  * accept's re-arm before. A stop that comes during the pass ends the wait
- * after it: lio_timers_disarm then takes the timeout back, and the accept
- * stays in flight for the next run, as one does when no connection comes.
+ * after it: the run's end then takes both back, and the next run's first
+ * pass arms the accept again, at once. A connection that comes between
+ * the runs waits in the listener's backlog.
  *
  * The accept is armed only while a slot is free. With every slot taken,
  * the loop has no accept in flight, so a connection that comes waits in
@@ -573,7 +638,7 @@ static void init_coroutine_for_slot(lio_loop *loop, int32_t slot) {
  * Public API: Event Loop
  * ======================================================================== */
 
-lc_result_ptr lio_loop_create_ex(void) {
+lc_result_ptr lio_loop_create_on(const lio_ring_kernel *kernel) {
     /* The key of each thread's current loop first: with every key taken,
      * no loop is made, and nothing is allocated or opened. */
     if (!lio_key_ready()) return lc_err_ptr(LC_ERR_AGAIN);
@@ -584,12 +649,12 @@ lc_result_ptr lio_loop_create_ex(void) {
 
     lc_bytes_fill(loop, 0, sizeof(*loop));
 
-    lc_result_ptr ring_alloc = lc_async_ring_create(LIO_RING_SIZE);
-    if (lc_ptr_is_err(ring_alloc)) {
+    /* The ring, disabled: the thread that runs the loop enables it */
+    int32_t ring_error = lio_ring_setup(&loop->ring, kernel, LIO_SQ_ENTRIES, LIO_CQ_ENTRIES);
+    if (ring_error != 0) {
         lc_heap_free(loop);
-        return lc_err_ptr(ring_alloc.error);
+        return lc_err_ptr(ring_error);
     }
-    loop->ring = ring_alloc.value;
 
     /* The eventfd lio_loop_stop wakes the loop with. It blocks: io_uring
      * completes a read of a non-blocking fd at once with -EAGAIN when there
@@ -597,7 +662,7 @@ lc_result_ptr lio_loop_create_ex(void) {
      * After the ring, so the ring's fd is the lowest free one, as before. */
     lc_result wake = lc_event_fd_create(0, 0);
     if (lc_is_err(wake)) {
-        lc_async_ring_destroy(loop->ring);
+        lio_ring_close(&loop->ring);
         lc_heap_free(loop);
         return lc_err_ptr(wake.error);
     }
@@ -642,9 +707,22 @@ lc_result_ptr lio_loop_create_ex(void) {
     return lc_ok_ptr(loop);
 }
 
+lc_result_ptr lio_loop_create_ex(void) {
+    return lio_loop_create_on(&lio_ring_linux);
+}
+
 lio_loop *lio_loop_create(void) {
     lc_result_ptr created = lio_loop_create_ex();
     return lc_ptr_is_ok(created) ? created.value : NULL;
+}
+
+lio_loop_counts lio_loop_counts_of(const lio_loop *loop) {
+    return (lio_loop_counts){ .passes = loop->passes, .enters = loop->ring.enters,
+                              .most_enters_in_a_pass = loop->most_enters_in_a_pass };
+}
+
+const lio_ring *lio_loop_ring(const lio_loop *loop) {
+    return &loop->ring;
 }
 
 static bool lio_loop_teardown(lio_loop *loop);
@@ -731,20 +809,14 @@ static bool lio_can_retry(int32_t error) {
 
 /* Keep a read of the loop's eventfd in flight, so that the write of
  * lio_loop_stop ends the loop's wait. It is staged here and goes to the
- * kernel with the flush after. With the queue full, a flush makes room, as
- * for a connection's read. Should the second try fail too, the kernel is
- * refusing what is queued, and then the wait returns that error at once
- * instead of sleeping, and the next pass arms it. */
+ * kernel with the pass's enter. With the queue full, an enter makes room,
+ * as for a connection's read. Should the second try fail too, the kernel
+ * is refusing what is queued, and then the pass's enter returns that error
+ * at once instead of sleeping, and the next pass arms it. */
 static void lio_wake_arm(lio_loop *loop) {
     if (loop->wake_armed) return;
-    lc_result r = lc_async_submit_read(loop->ring, loop->wake_fd, &loop->wake_count,
-                                       sizeof loop->wake_count, 0, LIO_TAG_WAKE);
-    if (lc_is_err(r)) {
-        lc_async_flush(loop->ring);
-        r = lc_async_submit_read(loop->ring, loop->wake_fd, &loop->wake_count,
+    loop->wake_armed = lio_stage(loop, LIO_IORING_OP_READ, loop->wake_fd, (uint64_t)(uintptr_t)&loop->wake_count,
                                  sizeof loop->wake_count, 0, LIO_TAG_WAKE);
-    }
-    loop->wake_armed = lc_is_ok(r);
 }
 
 /* ===== The idle limit, each pass ===== */
@@ -788,7 +860,20 @@ static void lio_tick_arm(lio_loop *loop, int64_t now) {
  * shutdown(2) on its socket. Last it arms the tick, so that the wait ends
  * at the next deadline. Returns the errno of a clock that cannot be read,
  * as under a seccomp filter that refuses clock_gettime, on which the run
- * stops, as no limit could be kept, or 0. */
+ * stops, as no limit could be kept, or 0.
+ *
+ * A deadline is acted on once it is before loop->settled, a time a pass
+ * read before an enter of the ring's, and not as soon as it has passed.
+ * The ring runs the kernel's work for its requests, as the reads of the
+ * bytes a peer sent, only in an enter of its own (IORING_SETUP_DEFER_TASKRUN),
+ * and an enter submits before it runs that work: a cancel staged as soon
+ * as the deadline passed would go to the kernel ahead of the work for the
+ * bytes that came while the loop's thread was busy in a handler, and cut a
+ * wait that the peer had ended. Past settled, an enter has run that work,
+ * so a wait that the peer ended by then has its completion, and the cancel
+ * finds it done. The cost is a pass: the one that sees the deadline pass,
+ * whose wait the tick, armed for a deadline already past, ends at once,
+ * and the next, which acts. */
 static int32_t lio_idle_pass(lio_loop *loop) {
     if (loop->fresh.head < 0 && loop->timed.head < 0) return 0;
     int64_t limit_ms = atomic_load_explicit(&loop->idle_ms, memory_order_relaxed);
@@ -801,6 +886,9 @@ static int32_t lio_idle_pass(lio_loop *loop) {
         lc_sysret read = lc_kernel_get_clock(LC_CLOCK_MONOTONIC, &clock);
         if (read < 0) return (int32_t)-read;
         now = clock.seconds * 1000000000 + clock.nanoseconds;
+        if (loop->ring.enters != loop->seen_enters) loop->settled = loop->seen;
+        loop->seen = now;
+        loop->seen_enters = loop->ring.enters;
     }
 
     while (loop->fresh.head >= 0) {
@@ -817,7 +905,7 @@ static int32_t lio_idle_pass(lio_loop *loop) {
     while (loop->timed.head >= 0 && cancelled < LIO_IDLE_SWEEP) {
         int32_t slot = loop->timed.head;
         lio_slot *s = &loop->slots[slot];
-        if (s->deadline > now) break;
+        if (s->deadline > loop->settled) break;
         if (s->idle == LIO_IDLE_GRACE) {
             if (s->fd >= 0) (void)lc_socket_shutdown(s->fd, LC_SHUT_BOTH);
             s->idle = LIO_IDLE_SHUT_DOWN;
@@ -843,16 +931,29 @@ static int32_t lio_idle_pass(lio_loop *loop) {
 #define LIO_NO_FREE_SLOT "lightio: an accept completed with no slot free, though the loop arms one only " \
                          "while a slot is free"
 
+/* Whether a slot's request is in flight */
+static bool lio_slot_in_flight(const lio_slot *s) {
+    return s->state == SLOT_WAITING || s->state == SLOT_CANCELLING;
+}
+
 /* A connection's request has completed with `got`: its slot, which must
  * wait for the request of that generation, is READY to resume with `got`,
  * and leaves the idle lists. A request that the idle limit cancelled
  * gives -ETIMEDOUT for -ECANCELED, and one whose socket it shut down for
  * what that gave, 0 or an error: data it got, or bytes it sent, are
- * given as they are. */
+ * given as they are. A request that a run's end cancelled before it did
+ * anything, with -ECANCELED, is parked instead: the next run makes it
+ * again, and the slot keeps its place on the idle lists, and its deadline
+ * there. */
 static void lio_request_done(lio_loop *loop, uint64_t tag, int32_t got) {
     int32_t slot = lio_tag_slot(tag, LIO_NO_SLOT);
     lio_slot *s = &loop->slots[slot];
-    if (s->state != SLOT_WAITING || s->generation != lio_tag_generation(tag)) lc_panic(LIO_NOT_WAITED);
+    if (!lio_slot_in_flight(s) || s->generation != lio_tag_generation(tag)) lc_panic(LIO_NOT_WAITED);
+    if (s->state == SLOT_CANCELLING && got == -LC_ERR_CANCELED && s->idle == LIO_IDLE_NONE) {
+        s->state = SLOT_PARKED;
+        loop->parked++;
+        return;
+    }
     lio_list_remove(loop, slot);
     if (got == -LC_ERR_CANCELED && s->idle != LIO_IDLE_NONE) got = -LC_ERR_TIMEDOUT;
     else if (got <= 0 && s->idle == LIO_IDLE_SHUT_DOWN) got = -LC_ERR_TIMEDOUT;
@@ -862,7 +963,8 @@ static void lio_request_done(lio_loop *loop, uint64_t tag, int32_t got) {
 
 /* A cancel of the idle limit's has completed, with `got`. One that comes
  * after its request has completed, as the slot then waits for a later
- * request or for none, touches nothing but the count. One for the request
+ * request or for none, touches nothing but the count, and so does a
+ * drain's, whose slot is CANCELLING. One for the request
  * the slot waits for found it and cancelled it (0), so that its completion
  * follows; or found it completed (-ENOENT), with its completion not yet
  * taken; or found the kernel running it (-EALREADY). Either way the
@@ -883,40 +985,42 @@ static void lio_cancel_done(lio_loop *loop, uint64_t tag, int32_t got) {
  * the connection, or, when it failed, moves accepting on as
  * lio_accept_failed says; the backoff timeout's ends the backoff; a
  * cancel's is counted; a connection's request's makes its coroutine READY
- * to resume, and a cancel of one moves its idle state on; the eventfd
- * read's says it is no longer in flight, as the tick's does. A completion
- * that matches nothing of the loop's stops the program, with lc_panic. It
- * submits nothing: the loop arms the next accept, timeout or read in the
- * pass before its next wait, so the disarms, which take completions too,
- * arm none. Returns the errno a read of the eventfd failed with, as when
- * the program closed the fd, or the tick's timeout, or 0: the loop stops on
- * one, as nothing could wake it any more, or end a wait at a deadline.
- * EINTR is not one. */
-static int32_t lio_take_completions(lio_loop *loop, const lc_async_result *results, uint32_t n) {
+ * to resume, or parks it, and a cancel of one moves its idle state on; the
+ * eventfd read's says it is no longer in flight, as the tick's does. A
+ * completion that matches nothing of the loop's stops the program, with
+ * lc_panic. It submits nothing: the loop arms the next accept, timeout or
+ * read in the pass before its next wait, so a run's end's drain, which
+ * takes completions too, arms none. Returns the errno a read of the
+ * eventfd failed with, as when the program closed the fd, or the tick's
+ * timeout, or 0: the loop stops on one, as nothing could wake it any more,
+ * or end a wait at a deadline. EINTR is not one, nor ECANCELED, of the
+ * drain's cancel. */
+static int32_t lio_take_completions(lio_loop *loop, const lio_uring_cqe *results, uint32_t n) {
     int32_t wake_error = 0;
     for (uint32_t i = 0; i < n; i++) {
-        uint64_t kind = lio_tag_kind(results[i].tag);
+        uint64_t tag = results[i].user_data;
+        uint64_t kind = lio_tag_kind(tag);
         if (kind == LIO_KIND_REQUEST) {
-            lio_request_done(loop, results[i].tag, results[i].result);
+            lio_request_done(loop, tag, results[i].res);
         } else if (kind == LIO_KIND_CANCEL) {
-            lio_cancel_done(loop, results[i].tag, results[i].result);
+            lio_cancel_done(loop, tag, results[i].res);
         } else if (kind != LIO_KIND_OWN) {
             lc_panic(LIO_NO_OPERATION);
-        } else if (results[i].tag == LIO_TAG_WAKE) {
+        } else if (tag == LIO_TAG_WAKE) {
             loop->wake_armed = false;
-            int32_t got = results[i].result;
-            if (got < 0 && got != -LC_ERR_INTR && wake_error == 0) wake_error = -got;
-        } else if (results[i].tag == LIO_TAG_TICK) {
+            int32_t got = results[i].res;
+            if (got < 0 && got != -LC_ERR_INTR && got != -LC_ERR_CANCELED && wake_error == 0) wake_error = -got;
+        } else if (tag == LIO_TAG_TICK) {
             /* -ETIME when it ran out, -ECANCELED when it was taken back.
              * Any other errno means the timeout could not run, and the
              * next would fail as it did, at once. */
             loop->tick_armed = false;
             loop->tick_cancelling = false;
-            int32_t got = results[i].result;
+            int32_t got = results[i].res;
             if (got < 0 && got != -LC_ERR_TIME && got != -LC_ERR_CANCELED && wake_error == 0)
                 wake_error = -got;
-        } else if (results[i].tag == LIO_TAG_ACCEPT) {
-            int32_t got = results[i].result;
+        } else if (tag == LIO_TAG_ACCEPT) {
+            int32_t got = results[i].res;
             if (got >= 0) {
                 /* A connection: the next accept is armed at once, if a
                  * slot is still free */
@@ -932,21 +1036,21 @@ static int32_t lio_take_completions(lio_loop *loop, const lc_async_result *resul
                     if (lio_listener_lost(-got)) loop->server_fd = -1;
                 }
             }
-        } else if (results[i].tag == LIO_TAG_BACKOFF) {
-            /* -ETIME when the backoff ran out, -ECANCELED when
-             * lio_timers_disarm took it back: either way the next pass,
-             * of this run or the next, arms the accept. Any other errno
-             * means the timeout could not run, and the next would fail as
-             * it did, at once: then the loop stops accepting, with that
-             * errno, rather than try again and again at full CPU. */
-            int32_t got = results[i].result;
+        } else if (tag == LIO_TAG_BACKOFF) {
+            /* -ETIME when the backoff ran out, -ECANCELED when a run's
+             * end took it back: either way the next pass, of this run or
+             * the next, arms the accept. Any other errno means the timeout
+             * could not run, and the next would fail as it did, at once:
+             * then the loop stops accepting, with that errno, rather than
+             * try again and again at full CPU. */
+            int32_t got = results[i].res;
             if (got >= 0 || got == -LC_ERR_TIME || got == -LC_ERR_CANCELED) {
                 loop->accept_state = LIO_ACCEPT_IDLE;
             } else {
                 loop->accept_state = LIO_ACCEPT_STOPPED;
                 loop->accept_error = -got;
             }
-        } else if (results[i].tag == LIO_TAG_CANCEL) {
+        } else if (tag == LIO_TAG_CANCEL) {
             if (loop->cancels > 0) loop->cancels--;
         } else {
             lc_panic(LIO_NO_OPERATION);
@@ -955,48 +1059,281 @@ static int32_t lio_take_completions(lio_loop *loop, const lc_async_result *resul
     return wake_error;
 }
 
-/* Leave no read of the eventfd in flight, so that the kernel writes
- * wake_count no more once lio_loop_run has returned, and so that
- * lio_loop_run_threaded's read(2) of the eventfd gets every write. A write
- * of 1 completes the read, unless a stop's write has already; the wait
- * reaps it, and takes what completes with it as the loop does, for the
- * next run. It gives up when the ring fails, as the loop does, and when
- * the write fails, as when the program closed the fd, which nothing could
- * then complete the read through. */
-static void lio_wake_disarm(lio_loop *loop) {
-    if (!loop->wake_armed) return;
-    if (lc_is_err(lc_event_fd_write(loop->wake_fd, 1))) return;
-    while (loop->wake_armed) {
-        lc_async_result results[64];
-        lc_result waited = lc_async_wait_ex(loop->ring, results, 64);
-        (void)lio_take_completions(loop, results, (uint32_t)waited.value);
-        if (!lio_can_retry(waited.error)) return;
+/* ========================================================================
+ * Draining the ring
+ *
+ * Nothing of a loop's outlives its run in the kernel. What a loop can have
+ * in flight on its ring as a run ends: the accept, or the backoff's
+ * timeout; the eventfd's read; the tick; the idle limit's cancels; and
+ * each WAITING slot's request, a receive, a send or lio_sleep's timeout,
+ * into or out of a buffer that is often on the slot's coroutine stack.
+ * Unmapped with such a request in flight, the stack's pages could be
+ * mapped again, by anything, and the kernel would then write what the
+ * socket receives into that memory: a child of fork that holds the ring's
+ * fd keeps the ring and its requests alive past the ring's close, and
+ * closing a socket does not end a request on it, which holds the socket.
+ *
+ * And the ring takes the enters of one thread only, its issuer, the
+ * thread that enabled it: a destroy from another thread, as when the
+ * loop's thread has returned from its run, or a later run on another
+ * thread, could neither cancel nor reap what was left in flight on it.
+ *
+ * So each run, as it returns, drains the ring, on its own thread: it
+ * cancels every operation in flight, by its tag, with
+ * IORING_OP_ASYNC_CANCEL, and reaps until each has completed, taking each
+ * completion as the loop does. A cancelled request completes with
+ * -ECANCELED, having done nothing: its slot is parked, and the next run
+ * makes the request again, so that its handler, suspended in lio_read,
+ * lio_write or lio_sleep, never sees the stop. A request that completed
+ * first keeps what it did, and its handler resumes with it at the next
+ * run, as does one that an accept took meanwhile. A cancel names a
+ * connection's request by its tag, slot and generation, as the idle
+ * limit's do; a slot whose idle cancel is in flight gets no second one.
+ *
+ * lio_loop_destroy and each worker of lio_loop_run_threaded, as its run
+ * returns, end a loop with lio_loop_teardown, whose drain finds nothing in
+ * flight after a run that drained, and makes no enter. After one that
+ * could not, as io_uring failed, it drains as the run's end does, but
+ * takes the completions as the end of the loop: a connection that an
+ * accept took is closed, unserved; no coroutine is resumed, so a handler
+ * suspended in lio_read, lio_write or lio_sleep never returns from it; and
+ * a cancel that finds the request it was made for running in the kernel
+ * (-EALREADY), as an io_uring worker thread runs one that blocks, gets
+ * shutdown(2) on the slot's socket, which ends a receive or a send there.
+ * Then each slot that is not FREE has its socket closed and its stack
+ * unmapped, and the ring is closed.
+ *
+ * Each drain's wait is bounded: a timeout of LIO_DRAIN_MS, tagged
+ * LIO_TAG_DRAIN and itself cancelled and reaped once nothing else is in
+ * flight, ends a wait that nothing else would, and the monotonic clock
+ * bounds a run of waits that io_uring answers at once with EAGAIN or
+ * EBUSY. At the bound, or when io_uring fails with an error it cannot wait
+ * out, as on a thread that is not the ring's issuer, which it refuses with
+ * EEXIST, the drain gives up on what is still in flight. The teardown's
+ * then gets shutdown(2) on each such slot's socket, which is not waited
+ * for, and the slot's stack stays mapped, as does the loop's memory while
+ * the eventfd's read is among them, so that a late completion writes into
+ * memory that nothing else uses; its sockets are still closed and the ring
+ * closed. A cancel that cannot be staged, the queue being full, is staged
+ * again after the next wait has made room.
+ * ======================================================================== */
+
+/* Whether an operation of the loop's own or a slot's request is in
+ * flight. Cancels, and a drain's bound, are counted apart. */
+static bool lio_pending(const lio_loop *loop) {
+    if (loop->wake_armed || loop->tick_armed) return true;
+    if (loop->accept_state == LIO_ACCEPT_ARMED || loop->accept_state == LIO_ACCEPT_BACKING_OFF)
+        return true;
+    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++)
+        if (lio_slot_in_flight(&loop->slots[i])) return true;
+    return false;
+}
+
+/* Whether anything of the loop's is in flight on its ring */
+static bool lio_busy(const lio_loop *loop) {
+    return loop->cancels > 0 || lio_pending(loop);
+}
+
+/* shutdown(2) on the socket of each slot whose request is still in
+ * flight: the teardown's last resort, which ends a receive or send the
+ * kernel is in, without waiting for it. */
+static void lio_shut_down_in_flight(lio_loop *loop) {
+    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
+        lio_slot *s = &loop->slots[i];
+        if (lio_slot_in_flight(s) && s->fd >= 0) (void)lc_socket_shutdown(s->fd, LC_SHUT_BOTH);
     }
 }
 
-/* Leave no backoff timeout and no tick in flight as lio_loop_run returns,
- * so that neither outlives the run: a cancel takes each back, and the wait
- * reaps its completion and the cancel's, and the completions of the idle
- * limit's cancels in flight, and takes what completes with them as the
- * loop does, for the next run, which then arms the accept at once, and a
- * tick for the nearest deadline. It cancels rather than waits a timeout
- * out, so that a stop ends a run that is backing off, or waiting for a
- * deadline, as soon as one that is not. Should the backoff's cancel not be
- * staged, the wait reaps the timeout as it runs out, LIO_BACKOFF_LAST_MS at
- * most; should the tick's not be, the tick, which can be as far off as the
- * idle limit, stays in flight, and the next run or the teardown takes it.
- * It gives up when the ring fails, as the loop does. */
-static void lio_timers_disarm(lio_loop *loop) {
-    if (loop->accept_state == LIO_ACCEPT_BACKING_OFF) (void)lio_cancel(loop, LIO_TAG_BACKOFF);
-    if (loop->tick_armed && !loop->tick_cancelling)
-        loop->tick_cancelling = lio_cancel(loop, LIO_TAG_TICK);
-    while (loop->accept_state == LIO_ACCEPT_BACKING_OFF || (loop->tick_armed && loop->tick_cancelling) ||
-           loop->cancels > 0) {
-        lc_async_result results[64];
-        lc_result waited = lc_async_wait_ex(loop->ring, results, 64);
-        (void)lio_take_completions(loop, results, (uint32_t)waited.value);
-        if (!lio_can_retry(waited.error)) return;
+/* A drain's own state: whether the timeout that bounds its wait is in
+ * flight, and whether it ran out. */
+typedef struct {
+    bool deadline;
+    bool ran_out;
+} lio_drain_state;
+
+/* Take a completion the teardown reaps. Each says only that its operation
+ * is no longer in flight: nothing is served, resumed or armed again. A
+ * connection an accept took is closed. A slot's cancel that found the
+ * request it was made for running (-EALREADY) shuts its socket down, to
+ * end it. A request's completion must be for the request its slot waits
+ * for, and one that matches nothing of the loop's stops the program, with
+ * lc_panic, as in the run. */
+static void lio_teardown_take(lio_loop *loop, uint64_t tag, int32_t got) {
+    uint64_t kind = lio_tag_kind(tag);
+    if (kind == LIO_KIND_REQUEST) {
+        int32_t slot = lio_tag_slot(tag, LIO_NO_SLOT);
+        lio_slot *s = &loop->slots[slot];
+        if (!lio_slot_in_flight(s) || s->generation != lio_tag_generation(tag)) lc_panic(LIO_NOT_WAITED);
+        lio_list_remove(loop, slot);
+        s->pending_result = got;
+        s->state = SLOT_READY;
+    } else if (kind == LIO_KIND_CANCEL) {
+        lio_slot *s = &loop->slots[lio_tag_slot(tag, LIO_NO_SLOT)];
+        if (loop->cancels > 0) loop->cancels--;
+        if (got == -LC_ERR_ALREADY && lio_slot_in_flight(s) && s->generation == lio_tag_generation(tag) &&
+            s->fd >= 0)
+            (void)lc_socket_shutdown(s->fd, LC_SHUT_BOTH);
+    } else if (kind != LIO_KIND_OWN) {
+        lc_panic(LIO_NO_OPERATION);
+    } else if (tag == LIO_TAG_WAKE) {
+        loop->wake_armed = false;
+    } else if (tag == LIO_TAG_ACCEPT) {
+        if (got >= 0) lc_kernel_close_file(got);
+        loop->accept_state = LIO_ACCEPT_IDLE;
+    } else if (tag == LIO_TAG_BACKOFF) {
+        loop->accept_state = LIO_ACCEPT_IDLE;
+    } else if (tag == LIO_TAG_TICK) {
+        loop->tick_armed = false;
+        loop->tick_cancelling = false;
+    } else if (tag == LIO_TAG_CANCEL) {
+        if (loop->cancels > 0) loop->cancels--;
+    } else {
+        lc_panic(LIO_NO_OPERATION);
     }
+}
+
+/* Take the completions a drain reaps: the bound's own, and each other as
+ * the run takes it, or, for the teardown, as lio_teardown_take does. */
+static void lio_drain_take(lio_loop *loop, lio_drain_state *t, bool teardown,
+                           const lio_uring_cqe *results, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (results[i].user_data == LIO_TAG_DRAIN) {
+            t->deadline = false;
+            if (results[i].res == -LC_ERR_TIME) t->ran_out = true;
+        } else if (teardown) {
+            lio_teardown_take(loop, results[i].user_data, results[i].res);
+        } else {
+            (void)lio_take_completions(loop, &results[i], 1);
+        }
+    }
+}
+
+/* Cancel what is in flight and reap until nothing is, within the bound,
+ * as the comment above says: a run's end's drain, or the teardown's. */
+static void lio_drain(lio_loop *loop, bool teardown) {
+    if (!lio_busy(loop)) return;
+    const int64_t bound_ns = (int64_t)LIO_DRAIN_MS * 1000000;
+    int64_t start = lc_time_now_monotonic();
+    lio_drain_state t = { false, false };
+    bool accept_cancelled = false, backoff_cancelled = false, wake_cancelled = false;
+    bool tick_cancelled = loop->tick_cancelling, deadline_cancelled = false, gave_up = false;
+
+    for (;;) {
+        int64_t elapsed = lc_time_now_monotonic() - start;
+        bool waiting = !gave_up && lio_pending(loop);
+        if (waiting && (t.ran_out || elapsed >= bound_ns)) {
+            if (teardown) lio_shut_down_in_flight(loop);
+            gave_up = true;
+            waiting = false;
+        }
+        if (!waiting && loop->cancels == 0) {
+            /* Nothing of the loop's is left: the bound's timeout goes too */
+            if (!t.deadline) break;
+            if (!deadline_cancelled) deadline_cancelled = lio_cancel(loop, LIO_TAG_DRAIN);
+        }
+        if (elapsed >= 2 * bound_ns) break;   /* cancels never take this: a stop for a spin */
+
+        /* The bound, before every wait for something else */
+        if (!t.deadline && !deadline_cancelled) {
+            loop->drain_spec.tv_sec  = LIO_DRAIN_MS / 1000;
+            loop->drain_spec.tv_nsec = (int64_t)(LIO_DRAIN_MS % 1000) * 1000000;
+            t.deadline = lio_stage(loop, LIO_IORING_OP_TIMEOUT, -1, (uint64_t)(uintptr_t)&loop->drain_spec,
+                                   1, 0, LIO_TAG_DRAIN);
+        }
+        /* A cancel of each operation in flight that has none yet */
+        if (waiting) {
+            if (loop->accept_state == LIO_ACCEPT_ARMED && !accept_cancelled)
+                accept_cancelled = lio_cancel(loop, LIO_TAG_ACCEPT);
+            if (loop->accept_state == LIO_ACCEPT_BACKING_OFF && !backoff_cancelled)
+                backoff_cancelled = lio_cancel(loop, LIO_TAG_BACKOFF);
+            if (loop->wake_armed && !wake_cancelled)
+                wake_cancelled = lio_cancel(loop, LIO_TAG_WAKE);
+            if (loop->tick_armed && !tick_cancelled)
+                tick_cancelled = lio_cancel(loop, LIO_TAG_TICK);
+            for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
+                lio_slot *s = &loop->slots[i];
+                if (s->state != SLOT_WAITING || s->idle == LIO_IDLE_CANCELLING) continue;
+                if (!lio_cancel_request(loop, i)) break;   /* the queue is full: after the wait */
+                s->state = SLOT_CANCELLING;
+            }
+        }
+        lio_uring_cqe results[64];
+        lc_sysret entered = lio_ring_submit_and_wait(&loop->ring);
+        lio_drain_take(loop, &t, teardown, results, lio_ring_reap(&loop->ring, results, 64));
+        if (entered < 0 && !lio_can_retry((int32_t)-entered)) {
+            if (teardown && !gave_up) lio_shut_down_in_flight(loop);
+            break;
+        }
+    }
+}
+
+/* Make again each request that a run's end parked, as its handler made it,
+ * with a generation of its own: its slot waits for it again, on the idle
+ * list it was on, with the deadline it had there. A timeout waits out what
+ * was left of its time, by the monotonic clock, or all of it again when
+ * the clock could not be read. A request that cannot be staged gives its
+ * handler -EAGAIN, as the call that made it gives for one it cannot queue.
+ * At the start of a pass, before the handlers that are READY run, so that
+ * no slot is READY as the pass waits. */
+static void lio_unpark(lio_loop *loop) {
+    int64_t now = 0;
+    bool clock_read = false;
+    for (int32_t i = 0; i < LIO_MAX_SLOTS && loop->parked > 0; i++) {
+        lio_slot *s = &loop->slots[i];
+        if (s->state != SLOT_PARKED) continue;
+        loop->parked--;
+        if (s->op == LIO_IORING_OP_TIMEOUT && s->op_until != 0) {
+            if (!clock_read) {
+                now = lc_time_now_monotonic();
+                clock_read = true;
+            }
+            if (now != 0) {
+                int64_t left = s->op_until > now ? s->op_until - now : 0;
+                loop->timeout_specs[i].tv_sec  = left / 1000000000;
+                loop->timeout_specs[i].tv_nsec = left % 1000000000;
+            }
+        }
+        lio_next_request(loop, i);
+        if (lio_stage_request(loop, i) == 0) {
+            s->state = SLOT_WAITING;
+        } else {
+            lio_list_remove(loop, i);
+            s->pending_result = -LC_ERR_AGAIN;
+            s->state = SLOT_READY;
+        }
+    }
+}
+
+/* Make the loop's ring this thread's for the run. A ring set up disabled
+ * has for its issuer the thread that enables it, and takes no other
+ * thread's enters, so the first run enables the ring the loop was made
+ * with, and a later run on the same thread finds it its own. A later run
+ * on another thread, of another id or one the ring refuses with EEXIST,
+ * sets up a ring of its own and enables it, as the run before drained the
+ * last one; so does a run in a child of fork, whose copy of the ring is
+ * its parent's. 0, or
+ * the errno that ends the run before its first pass: the set-up's or the
+ * enable's, or EEXIST when the last run could not drain its ring, which is
+ * then not given up. */
+static int32_t lio_ring_take(lio_loop *loop) {
+    lio_ring *ring = &loop->ring;
+    if (ring->fd >= 0 && ring->pid == lc_kernel_get_process_id()) {
+        if (!ring->enabled) return lio_ring_enable(ring);
+        /* A thread of the issuer's id: ours, unless it took the id of an
+         * issuer that has exited, which the probe's EEXIST says, or the
+         * ring failing as the first pass will find, as with EBADF. The
+         * probe is made of that thread only, as a kernel may take an
+         * enter that waits for nothing from another thread while no
+         * completion of the ring's is due. */
+        if (ring->issuer == lc_kernel_get_thread_id() && lio_ring_probe(ring) != -LC_ERR_EXIST) return 0;
+    }
+    if (ring->fd >= 0) {
+        if (lio_busy(loop)) return LC_ERR_EXIST;
+        lio_ring_close(ring);
+    }
+    int32_t error = lio_ring_setup(ring, ring->kernel, LIO_SQ_ENTRIES, LIO_CQ_ENTRIES);
+    if (error != 0) return error;
+    return lio_ring_enable(ring);
 }
 
 /* Take the loop for a run, of lio_loop_run or lio_loop_run_threaded, or
@@ -1018,7 +1355,16 @@ void lio_loop_run(lio_loop *loop) {
     set_current_loop(loop);
     bool stopped = false;
 
-    for (;;) {
+    /* The ring, this thread's for the run: one that cannot be made so ends
+     * the run, with its errno, before the first pass. No deadline is acted
+     * on before the run's ring has been entered once (lio_idle_pass). */
+    loop->error = lio_ring_take(loop);
+    loop->seen_enters = loop->ring.enters;
+    loop->settled = INT64_MIN;
+
+    while (loop->error == 0) {
+        uint64_t enters_before = loop->ring.enters;
+
         /* A stop: one made before the run, on entry, and then after each
          * wait, which a stop's write to the eventfd ends, as does the
          * signal whose handler stopped the loop on this thread. */
@@ -1027,7 +1373,9 @@ void lio_loop_run(lio_loop *loop) {
             break;
         }
 
-        /* 1. Run all READY coroutines */
+        /* 1. Make again what the last run's end parked, then run all READY
+         * coroutines */
+        if (loop->parked > 0) lio_unpark(loop);
         for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
             if (loop->slots[i].state == SLOT_READY) {
                 loop->current_slot = i;
@@ -1072,26 +1420,27 @@ void lio_loop_run(lio_loop *loop) {
             break;
         }
 
-        /* 3. Keep the eventfd's read in flight, arm the accept or its
-         * backoff, and flush io_uring submissions */
+        /* 3. Keep the eventfd's read in flight, and arm the accept or its
+         * backoff */
         lio_wake_arm(loop);
         lio_accept_arm(loop);
-        lc_result flushed = lc_async_flush_ex(loop->ring);
-        if (!lio_can_retry(flushed.error)) {
-            loop->error = flushed.error;
-            break;
-        }
 
-        /* 4. Wait for completions. A signal ends the wait too, with error 0. */
-        lc_async_result results[64];
-        lc_result waited = lc_async_wait_ex(loop->ring, results, 64);
+        /* 4. The pass's one entry into the kernel: submit what the pass
+         * staged and wait for a completion, together, or not at all when
+         * completions are waiting already. A signal ends the wait too. */
+        lc_sysret entered = lio_ring_submit_and_wait(&loop->ring);
+        uint64_t made = loop->ring.enters - enters_before;
+        if (made > loop->most_enters_in_a_pass) loop->most_enters_in_a_pass = made;
+        loop->passes++;
 
         /* 5. Process completions */
-        int32_t wake_error = lio_take_completions(loop, results, (uint32_t)waited.value);
+        lio_uring_cqe results[64];
+        uint32_t n = lio_ring_reap(&loop->ring, results, 64);
+        int32_t wake_error = lio_take_completions(loop, results, n);
 
-        /* After the completions the wait returned, so none is lost */
-        if (!lio_can_retry(waited.error)) {
-            loop->error = waited.error;
+        /* After the completions the enter gave, so none is lost */
+        if (entered < 0 && !lio_can_retry((int32_t)-entered)) {
+            loop->error = (int32_t)-entered;
             break;
         }
         if (wake_error != 0) {
@@ -1100,8 +1449,10 @@ void lio_loop_run(lio_loop *loop) {
         }
     }
 
-    lio_timers_disarm(loop);
-    lio_wake_disarm(loop);
+    /* Nothing of the run's is left in flight, but what an io_uring failure
+     * keeps there: the next run, on any thread, and the teardown, find the
+     * ring drained. */
+    lio_drain(loop, false);
 
     /* The errno that stopped accepting, unless io_uring's made the run
      * return: kept across runs, so a run of a loop whose listener failed
@@ -1118,188 +1469,7 @@ void lio_loop_run(lio_loop *loop) {
 
 /* ========================================================================
  * Teardown
- *
- * lio_loop_destroy and each worker of lio_loop_run_threaded, as its run
- * returns, end a loop with lio_loop_teardown. What a loop can have in
- * flight on its ring then: the accept, which a run leaves armed for the
- * next; and, after a run that io_uring failed, the eventfd's read, the
- * backoff's timeout, the tick and cancels, the idle limit's among them;
- * and each WAITING slot's request, a
- * receive, a send or lio_sleep's timeout, into or out of a buffer that is
- * often on the slot's coroutine stack. Unmapped with such a request in
- * flight, the stack's pages could be mapped again, by anything, and the
- * kernel would then write what the socket receives into that memory: a
- * child of fork that holds the ring's fd keeps the ring and its requests
- * alive past the ring's destroy, and closing a socket does not end a
- * request on it, which holds the socket.
- *
- * So the teardown cancels every operation in flight, by its tag, with
- * IORING_OP_ASYNC_CANCEL, and reaps until each has completed: a cancelled
- * request completes with -ECANCELED, or with what it did if it completed
- * first. A cancel names a connection's request by its tag, slot and
- * generation, as the idle limit's do. One that finds the request it was
- * made for running in the kernel (-EALREADY), as an io_uring worker thread
- * runs one that blocks, gets shutdown(2) on the slot's socket, which ends
- * a receive or a send there; one that comes after its request completed
- * touches nothing.
- * A connection that an accept took meanwhile is closed, unserved. No
- * coroutine is resumed: a handler suspended in lio_read, lio_write or
- * lio_sleep never returns from it. Then each slot that is not FREE has its
- * socket closed and its stack unmapped, and the ring is destroyed.
- *
- * The wait is bounded: a timeout of LIO_TEARDOWN_MS, tagged
- * LIO_TAG_TEARDOWN and itself cancelled and reaped once nothing else is in
- * flight, ends a wait that nothing else would, and the monotonic clock
- * bounds a run of waits that io_uring answers at once with EAGAIN or EBUSY.
- * At the bound, or when io_uring fails with an error it cannot wait out,
- * the teardown gives up on what is still in flight: each such slot's
- * socket gets shutdown(2), which is not waited for, and its stack stays
- * mapped, as does the loop's memory while the eventfd's read is among
- * them, so that a late completion writes into memory that nothing else
- * uses. Its sockets are still closed and the ring destroyed. A cancel that
- * cannot be staged, the queue being full, is staged again after the next
- * wait has made room.
  * ======================================================================== */
-
-/* Whether a slot's request is in flight */
-static bool lio_slot_in_flight(const lio_slot *s) {
-    return s->state == SLOT_WAITING || s->state == SLOT_CANCELLING;
-}
-
-/* Whether the teardown still waits for an operation of the loop's own or
- * a slot's request. Cancels and the bound's timeout are counted apart. */
-static bool lio_teardown_pending(const lio_loop *loop) {
-    if (loop->wake_armed || loop->tick_armed) return true;
-    if (loop->accept_state == LIO_ACCEPT_ARMED || loop->accept_state == LIO_ACCEPT_BACKING_OFF)
-        return true;
-    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++)
-        if (lio_slot_in_flight(&loop->slots[i])) return true;
-    return false;
-}
-
-/* shutdown(2) on the socket of each slot whose request is still in
- * flight: the teardown's last resort, which ends a receive or send the
- * kernel is in, without waiting for it. */
-static void lio_shut_down_in_flight(lio_loop *loop) {
-    for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
-        lio_slot *s = &loop->slots[i];
-        if (lio_slot_in_flight(s) && s->fd >= 0) (void)lc_socket_shutdown(s->fd, LC_SHUT_BOTH);
-    }
-}
-
-/* The teardown's own state: whether the timeout that bounds its wait is in
- * flight, and whether it ran out. */
-typedef struct {
-    bool deadline;
-    bool ran_out;
-} lio_teardown_state;
-
-/* Take the completions the teardown reaps. Each says only that its
- * operation is no longer in flight: nothing is served, resumed or armed
- * again. A connection an accept took is closed. A slot's cancel that found
- * the request it was made for running (-EALREADY) shuts its socket down,
- * to end it. A request's completion must be for the request its slot
- * waits for, and one that matches nothing of the loop's stops the
- * program, with lc_panic, as in the run. */
-static void lio_teardown_take(lio_loop *loop, lio_teardown_state *t,
-                              const lc_async_result *results, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t tag = results[i].tag;
-        int32_t got = results[i].result;
-        uint64_t kind = lio_tag_kind(tag);
-        if (kind == LIO_KIND_REQUEST) {
-            int32_t slot = lio_tag_slot(tag, LIO_NO_SLOT);
-            lio_slot *s = &loop->slots[slot];
-            if (!lio_slot_in_flight(s) || s->generation != lio_tag_generation(tag)) lc_panic(LIO_NOT_WAITED);
-            lio_list_remove(loop, slot);
-            s->pending_result = got;
-            s->state = SLOT_READY;
-        } else if (kind == LIO_KIND_CANCEL) {
-            lio_slot *s = &loop->slots[lio_tag_slot(tag, LIO_NO_SLOT)];
-            if (loop->cancels > 0) loop->cancels--;
-            if (got == -LC_ERR_ALREADY && lio_slot_in_flight(s) && s->generation == lio_tag_generation(tag) &&
-                s->fd >= 0)
-                (void)lc_socket_shutdown(s->fd, LC_SHUT_BOTH);
-        } else if (kind != LIO_KIND_OWN) {
-            lc_panic(LIO_NO_OPERATION);
-        } else if (tag == LIO_TAG_WAKE) {
-            loop->wake_armed = false;
-        } else if (tag == LIO_TAG_ACCEPT) {
-            if (got >= 0) lc_kernel_close_file(got);
-            loop->accept_state = LIO_ACCEPT_IDLE;
-        } else if (tag == LIO_TAG_BACKOFF) {
-            loop->accept_state = LIO_ACCEPT_IDLE;
-        } else if (tag == LIO_TAG_TICK) {
-            loop->tick_armed = false;
-            loop->tick_cancelling = false;
-        } else if (tag == LIO_TAG_TEARDOWN) {
-            t->deadline = false;
-            if (got == -LC_ERR_TIME) t->ran_out = true;
-        } else if (tag == LIO_TAG_CANCEL) {
-            if (loop->cancels > 0) loop->cancels--;
-        } else {
-            lc_panic(LIO_NO_OPERATION);
-        }
-    }
-}
-
-/* Cancel what is in flight and reap until nothing is, within the bound:
- * the teardown's first half, in the process that made the loop. */
-static void lio_teardown_drain(lio_loop *loop) {
-    const int64_t bound_ns = (int64_t)LIO_TEARDOWN_MS * 1000000;
-    int64_t start = lc_time_now_monotonic();
-    lio_teardown_state t = { false, false };
-    bool accept_cancelled = false, backoff_cancelled = false, wake_cancelled = false;
-    bool tick_cancelled = loop->tick_cancelling, deadline_cancelled = false, gave_up = false;
-
-    for (;;) {
-        int64_t elapsed = lc_time_now_monotonic() - start;
-        bool waiting = !gave_up && lio_teardown_pending(loop);
-        if (waiting && (t.ran_out || elapsed >= bound_ns)) {
-            lio_shut_down_in_flight(loop);
-            gave_up = true;
-            waiting = false;
-        }
-        if (!waiting && loop->cancels == 0) {
-            /* Nothing of the loop's is left: the bound's timeout goes too */
-            if (!t.deadline) break;
-            if (!deadline_cancelled) deadline_cancelled = lio_cancel(loop, LIO_TAG_TEARDOWN);
-        }
-        if (elapsed >= 2 * bound_ns) break;   /* cancels never take this: a stop for a spin */
-
-        /* The bound, before every wait for something else */
-        if (!t.deadline && !deadline_cancelled) {
-            loop->teardown_spec.tv_sec  = LIO_TEARDOWN_MS / 1000;
-            loop->teardown_spec.tv_nsec = (int64_t)(LIO_TEARDOWN_MS % 1000) * 1000000;
-            t.deadline = lio_stage(loop, LIO_IORING_OP_TIMEOUT, -1,
-                                   (uint64_t)(uintptr_t)&loop->teardown_spec, 1, 0,
-                                   LIO_TAG_TEARDOWN);
-        }
-        /* A cancel of each operation in flight that has none yet */
-        if (waiting) {
-            if (loop->accept_state == LIO_ACCEPT_ARMED && !accept_cancelled)
-                accept_cancelled = lio_cancel(loop, LIO_TAG_ACCEPT);
-            if (loop->accept_state == LIO_ACCEPT_BACKING_OFF && !backoff_cancelled)
-                backoff_cancelled = lio_cancel(loop, LIO_TAG_BACKOFF);
-            if (loop->wake_armed && !wake_cancelled)
-                wake_cancelled = lio_cancel(loop, LIO_TAG_WAKE);
-            if (loop->tick_armed && !tick_cancelled)
-                tick_cancelled = lio_cancel(loop, LIO_TAG_TICK);
-            for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
-                if (loop->slots[i].state != SLOT_WAITING) continue;
-                if (!lio_cancel_request(loop, i)) break;   /* the queue is full: after the wait */
-                loop->slots[i].state = SLOT_CANCELLING;
-            }
-        }
-        lc_async_result results[64];
-        lc_result waited = lc_async_wait_ex(loop->ring, results, 64);
-        lio_teardown_take(loop, &t, results, (uint32_t)waited.value);
-        if (!lio_can_retry(waited.error)) {
-            if (!gave_up) lio_shut_down_in_flight(loop);
-            break;
-        }
-    }
-}
 
 /* Close slot's socket and free its stack. A request still in flight, as
  * after a teardown that gave up, keeps the stack mapped: the kernel may yet
@@ -1314,30 +1484,32 @@ static void lio_slot_release(lio_loop *loop, lio_slot *s) {
     loop->active_count--;
 }
 
-/* End the loop's ring and connections, as the comment above says, once:
- * a second call does nothing. In a child of fork, whose copy of the loop
- * shares its ring with the parent, the requests in flight are the
+/* End the loop's ring and connections, as the comment on draining says,
+ * once: a second call does nothing. In a child of fork, whose copy of the
+ * loop shares its ring with the parent, the requests in flight are the
  * parent's, into the parent's memory: the child cancels and reaps none of
  * them, and only closes its copies of the sockets, unmaps its copies of
- * the stacks and destroys its copy of the ring. The listener and the
- * eventfd are the caller's to close. Returns whether the loop's memory may
- * be freed: false when the eventfd's read may still complete into it. */
+ * the stacks and closes its copy of the ring. A child that ran the loop
+ * has a ring of its own, made by its run, and drains it as the parent
+ * does its. The listener and the eventfd are the caller's to close.
+ * Returns whether the loop's memory may be freed: false when the
+ * eventfd's read may still complete into it. */
 static bool lio_loop_teardown(lio_loop *loop) {
     if (loop->torn_down) return !loop->keep_memory;
     loop->torn_down = true;
-    bool own = lc_kernel_get_process_id() == loop->pid;
-    if (own) lio_teardown_drain(loop);
+    bool own = loop->ring.fd >= 0 && loop->ring.pid == lc_kernel_get_process_id();
+    if (own) lio_drain(loop, true);
     for (int32_t i = 0; i < LIO_MAX_SLOTS; i++) {
         lio_slot *s = &loop->slots[i];
         if (s->state == SLOT_FREE) continue;
         if (!own) s->state = SLOT_READY;   /* nothing of the child's is in flight */
         lio_slot_release(loop, s);
     }
+    loop->parked = 0;
     loop->fresh = (lio_slot_list){ -1, -1 };
     loop->timed = (lio_slot_list){ -1, -1 };
     loop->keep_memory = own && loop->wake_armed;
-    lc_async_ring_destroy(loop->ring);
-    loop->ring = NULL;
+    lio_ring_close(&loop->ring);
     return !loop->keep_memory;
 }
 
@@ -1403,36 +1575,19 @@ lc_result lio_tcp_serve(lio_loop *loop, uint16_t port, lio_handler handler) {
  * Public API: Async I/O (called from within a handler coroutine)
  * ======================================================================== */
 
-/*
- * Stage an SQE and, if the submission queue is full, flush the ring (publishing
- * queued SQEs to the kernel to free room) and retry once. Returns true on a
- * successful stage. If it still fails we must NOT suspend: no SQE was queued, so
- * no completion will ever arrive, and the coroutine would wait forever — a hang
- * plus a slot/stack/fd leak. The caller reports the error instead.
- */
-static bool lio_try_submit_read(lio_loop *loop, int32_t fd, void *buf,
-                                uint32_t count, uint64_t tag, int32_t *err) {
-    lc_result r = lc_async_submit_receive(loop->ring, fd, buf, count, 0, tag);
-    if (lc_is_err(r)) {
-        lc_async_flush(loop->ring);
-        r = lc_async_submit_receive(loop->ring, fd, buf, count, 0, tag);
-        if (lc_is_err(r)) { *err = -(int32_t)r.error; return false; }
-    }
-    return true;
-}
-
-/* A send, not a write: a write to a socket whose peer has reset the
- * connection raises SIGPIPE, which ends the process, as one client could
- * make it. The send has MSG_NOSIGNAL, and completes with -EPIPE instead. */
-static bool lio_try_submit_write(lio_loop *loop, int32_t fd, const void *buf,
-                                 uint32_t count, uint64_t tag, int32_t *err) {
-    lc_result r = lc_async_submit_send(loop->ring, fd, buf, count, 0, tag);
-    if (lc_is_err(r)) {
-        lc_async_flush(loop->ring);
-        r = lc_async_submit_send(loop->ring, fd, buf, count, 0, tag);
-        if (lc_is_err(r)) { *err = -(int32_t)r.error; return false; }
-    }
-    return true;
+/* Make the request of the handler of `slot`, as the slot now describes
+ * it, and stage it. With the submission queue full, an enter makes room
+ * and the stage is tried again; if it still fails the handler must NOT
+ * suspend: no SQE was queued, so no completion would ever come, and the
+ * coroutine would wait for ever, holding its slot, stack and fd. The call
+ * gives the error instead: -EAGAIN. */
+static int32_t lio_request(lio_loop *loop, int32_t slot, uint8_t op, uint64_t addr, uint32_t len) {
+    lio_slot *s = &loop->slots[slot];
+    lio_next_request(loop, slot);
+    s->op = op;
+    s->op_addr = addr;
+    s->op_len = len;
+    return lio_stage_request(loop, slot);
 }
 
 /* The slot of the handler that makes a call with stream, which must be the
@@ -1482,12 +1637,9 @@ int32_t lio_read(lio_stream *stream, void *buf, uint32_t count) {
     (void)lio_handler_slot(stream, LIO_NOT_ITS_STREAM("lio_read"));
     lio_loop *loop = stream->loop;
 
-    /* Submit read to io_uring (offset -1 = current position / no offset) */
-    int32_t err = 0;
-    uint64_t tag = lio_next_request(loop, stream->slot);
-    if (!lio_try_submit_read(loop, stream->fd, buf, count, tag, &err)) {
-        return err;  /* fail fast rather than suspend forever */
-    }
+    /* A receive on the socket */
+    int32_t error = lio_request(loop, stream->slot, LIO_IORING_OP_RECV, (uint64_t)(uintptr_t)buf, count);
+    if (error != 0) return -error;   /* fail fast rather than suspend forever */
 
     /* Suspend this coroutine until it completes, or the idle limit passes */
     return lio_wait(loop, stream->slot, true);
@@ -1506,14 +1658,16 @@ int32_t lio_write(lio_stream *stream, const void *buf, uint32_t count) {
     uint32_t written = 0;
 
     while (written < count) {
-        int32_t err = 0;
-        uint64_t tag = lio_next_request(loop, stream->slot);
-        if (!lio_try_submit_write(loop, stream->fd,
-                                  (const uint8_t *)buf + written,
-                                  count - written, tag, &err)) {
+        /* A send, not a write: a write to a socket whose peer has reset
+         * the connection raises SIGPIPE, which ends the process, as one
+         * client could make it. The send has MSG_NOSIGNAL, and completes
+         * with -EPIPE instead. */
+        int32_t error = lio_request(loop, stream->slot, LIO_IORING_OP_SEND,
+                                    (uint64_t)(uintptr_t)((const uint8_t *)buf + written), count - written);
+        if (error != 0) {
             /* Nothing was queued; report the error rather than hang. If some
              * bytes were already written, return that partial count instead. */
-            return written > 0 ? (int32_t)written : err;
+            return written > 0 ? (int32_t)written : -error;
         }
 
         /* Each send waits for the peer, within the idle limit of its own */
@@ -1549,7 +1703,7 @@ int32_t lio_stream_fd(const lio_stream *stream) {
 
 /* A negative time is refused before anything is queued: the kernel would
  * refuse its timespec, and the sleep would return at once. A timeout that
- * cannot be queued, the submission queue being full after a flush, gives
+ * cannot be queued, the submission queue being full after an enter, gives
  * that error instead of a sleep of no time, which a caller's loop around
  * the sleep would make a spin. */
 int32_t lio_sleep(lio_stream *stream, int64_t milliseconds) {
@@ -1557,35 +1711,24 @@ int32_t lio_sleep(lio_stream *stream, int64_t milliseconds) {
     lio_loop *loop = stream->loop;
     int32_t slot   = stream->slot;
     if (milliseconds < 0) return -LC_ERR_INVAL;
-    uint64_t tag = lio_next_request(loop, slot);
 
-    /* Set up timeout spec */
+    /* Its time, relative, as the kernel takes it, and when it ends on the
+     * monotonic clock, so that a run's end that parks it leaves it what is
+     * left of it at the next run: 0 when the clock cannot be read, and the
+     * farthest time for a sleep that ends past it. */
     loop->timeout_specs[slot].tv_sec  = milliseconds / 1000;
     loop->timeout_specs[slot].tv_nsec = (milliseconds % 1000) * 1000000;
+    int64_t now = lc_time_now_monotonic();
+    int64_t until = 0;
+    if (now > 0) until = milliseconds <= (INT64_MAX - now) / 1000000 ? now + milliseconds * 1000000 : INT64_MAX;
+    loop->slots[slot].op_until = until;
 
-    /*
-     * IORING_OP_TIMEOUT SQE layout:
-     *   opcode = 11 (IORING_OP_TIMEOUT)
-     *   fd     = -1 (unused)
-     *   addr   = pointer to kernel_timespec
-     *   len    = 1 (required by kernel)
-     *   off    = 0 (pure timeout, no completion count)
-     *   rw_flags = 0 (relative timeout)
-     *
-     * The CQE result will be -62 (ETIME) — that's normal for a timeout.
-     */
-    lc_result sr = lc_async_submit_raw(loop->ring, LIO_IORING_OP_TIMEOUT, -1,
-                                       (uint64_t)(uintptr_t)&loop->timeout_specs[slot],
-                                       1, 0, 0, tag);
-    if (lc_is_err(sr)) {
-        lc_async_flush(loop->ring);
-        sr = lc_async_submit_raw(loop->ring, LIO_IORING_OP_TIMEOUT, -1,
-                                 (uint64_t)(uintptr_t)&loop->timeout_specs[slot],
-                                 1, 0, 0, tag);
-        /* If the timeout still can't be queued, no completion will wake us:
-         * say so, rather than block forever or return as if it had slept */
-        if (lc_is_err(sr)) return -(int32_t)sr.error;
-    }
+    /* A timeout of len 1, off 0 and no flags, which completes with -ETIME
+     * once its time has passed. If it can't be queued, no completion will
+     * wake the handler: say so, rather than block for ever or return as if
+     * it had slept. */
+    int32_t error = lio_request(loop, slot, LIO_IORING_OP_TIMEOUT, (uint64_t)(uintptr_t)&loop->timeout_specs[slot], 1);
+    if (error != 0) return -error;
 
     /* Its own time bounds it: the idle limit does not cut it */
     int32_t got = lio_wait(loop, slot, false);
@@ -1683,7 +1826,7 @@ static lc_result lio_run_threaded(lio_loop *loop, uint32_t thread_count) {
     uint32_t created_count = 0;
     int32_t first_error = 0;
     for (uint32_t i = 0; i < thread_count; i++) {
-        lc_result_ptr created = lio_loop_create_ex();
+        lc_result_ptr created = lio_loop_create_on(loop->ring.kernel);
         if (lc_ptr_is_err(created)) {
             if (first_error == 0) first_error = created.error;
             continue;
@@ -1717,10 +1860,13 @@ static lc_result lio_run_threaded(lio_loop *loop, uint32_t thread_count) {
      * sets the flag, then writes the eventfd, which ends the read. So does
      * a signal, after which the flag is looked at again. No io_uring read
      * of the eventfd takes the write instead: lio_loop_run leaves none in
-     * flight, and the disarm reaps one a run that failed may have left. A
-     * read that fails otherwise, as when the program closed the fd, ends
-     * the wait, with its errno for lio_loop_error. */
-    lio_wake_disarm(loop);
+     * flight, but after an io_uring failure, and the drain here ends one
+     * that a run on this thread left. One left on the ring of a run on
+     * another thread is done only in an enter of that thread's, as the
+     * ring is set up, and so takes no write. A read that fails otherwise,
+     * as when the program closed the fd, ends the wait, with its errno for
+     * lio_loop_error. */
+    lio_drain(loop, false);
     int32_t wait_error = 0;
     while (!lio_stop_requested(loop)) {
         lc_result woken = lc_event_fd_read(loop->wake_fd, NULL);

@@ -6,9 +6,9 @@
  * thought for its connections: the socket and the 64 KiB stack of every
  * slot still open stayed, for the life of the process, and lio_loop_destroy
  * unmapped the stacks of the loop's own but never closed their sockets. Now
- * both end a loop with one teardown, which cancels and reaps what is in
- * flight, then closes the socket of every slot that is not free and unmaps
- * its stack.
+ * both end a loop with one teardown, which closes the socket of every slot
+ * that is not free and unmaps its stack, once nothing is in flight: the
+ * run's end cancels and reaps what is, and the teardown what it left.
  *
  * Each test serves CLIENTS connections on port 0, each echoed once, so that
  * the loop has taken it, and then waiting in lio_read, and stops the loop

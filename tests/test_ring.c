@@ -1,0 +1,865 @@
+/*
+ * test_ring.c — tests for lightio's io_uring ring, src/ring.c, through its
+ * private header, src/ring.h.
+ *
+ * Most run the ring on a kernel of the test's own, through the ring's seam
+ * (lio_ring_kernel): one that reports, at set-up, the layout Linux gives a
+ * ring of 512 SQEs and 4,096 completions, in memory of the test's, and
+ * then writes the indexes of the queues as the test tells it. So each
+ * bound the ring checks is tried on both sides of it:
+ *
+ *   - At set-up, each size, feature, offset and value the kernel reports
+ *     that does not fit the ring's mappings is refused, with
+ *     LC_ERR_OPNOTSUPP, and the ring closed: its fd closed, and each
+ *     mapping it made unmapped. So is a loop made on such a kernel.
+ *   - As the ring runs, an index the kernel writes out of bounds stops the
+ *     program with lc_panic: a completion queue tail that says more
+ *     completions wait than the queue has entries, or that is behind its
+ *     head, and a submission queue head that passes the tail the ring
+ *     published, or moves back. Each is a death test; the indexes at the
+ *     bound, and across the wrap of 2^32, are taken.
+ *   - The ring stages nothing past the completion queue's room, and enters
+ *     the kernel once a pass, to submit and wait together, and not at all
+ *     when completions wait.
+ *
+ * The last tests run the ring on Linux, as lio_ring_linux calls it: it
+ * reads a pipe and times out; it takes enters of its issuer only, the
+ * thread that enabled it; a child of fork has none of its mappings; and,
+ * in the faultinject build, a mapping that cannot be made MADV_DONTFORK is
+ * not kept. Those need io_uring with the flags of Linux 6.1, and skip
+ * where it is not there, as under qemu-user.
+ */
+
+#include "test.h"
+#include "../src/ring.h"
+#ifdef LC_FAULTINJECT
+#include <lightc/fault.h>
+#endif
+#include <lightc/print.h>
+#include <lightc/signal.h>
+#include <lightc/string.h>
+#include <lightc/syscall.h>
+#include <lightc/thread.h>
+#include <lightc/time.h>
+#include <stdatomic.h>
+
+#define SQ       512
+#define CQ       4096
+#define FAKE_FD  999              /* the fd the test's kernel gives: none of the process's */
+
+/* ===== A kernel of the test's own ===== */
+
+/* Its memory: the queues' mapping, as large as a layout the ring takes
+ * can be, and the SQEs */
+static _Alignas(4096) uint8_t fake_queues[LIO_RING_HEADER_MAX + CQ * sizeof(lio_uring_cqe) +
+                                          LIO_RING_ALIGN_MAX + SQ * sizeof(uint32_t)];
+static _Alignas(4096) lio_uring_sqe fake_sqes[SQ];
+
+/* A value it writes in the mapping wrong, as it sets the ring up */
+typedef enum {
+    WRONG_NONE,
+    WRONG_SQ_MASK,
+    WRONG_SQ_ENTRIES,
+    WRONG_CQ_MASK,
+    WRONG_CQ_ENTRIES,
+    WRONG_SQ_TAIL,      /* a submission queue that holds SQEs already */
+    WRONG_CQ_TAIL,      /* a completion queue that holds completions already */
+} fake_wrong;
+
+static struct {
+    lio_uring_params report;    /* what io_uring_setup reports */
+    lc_sysret        setup_result;   /* an error, or 0 for FAKE_FD */
+    fake_wrong       wrong;
+    uint32_t         first_index;    /* each queue's head and tail at set-up */
+    int32_t          map_fails;      /* the map that fails, 1 or 2, and with what */
+    int32_t          map_error;
+    lc_sysret        enter_result;   /* what each enter gives, but -1 for its to_submit */
+    bool             consume;        /* an enter takes every SQE offered */
+
+    /* What it saw */
+    uint32_t setup_entries, setup_flags, setup_cq_entries;
+    int32_t  maps, unmaps, closes, closed_fd;
+    void    *mapped[2];
+    size_t   mapped_length[2];
+    uint64_t mapped_offset[2];
+    void    *unmapped[2];
+    size_t   unmapped_length[2];
+    int32_t  enters;
+    uint32_t enter_args[8][3];       /* to_submit, min_complete, flags, of the first eight */
+    int32_t  registers;
+    uint32_t register_opcode;
+} fake;
+
+/* Where Linux 6.12 on x86_64 puts each field of the queues of a ring of
+ * 512 SQEs and 4,096 completions, as it reports them: the heads and tails,
+ * the masks, the entries and the flags in the first cache line, the
+ * completions from the second, and the submission queue's array after
+ * them. */
+#define LINUX_CQES   64
+#define LINUX_ARRAY  (LINUX_CQES + CQ * 16)
+#define LINUX_SIZE   (LINUX_ARRAY + SQ * 4)
+
+static lio_uring_params linux_report(void) {
+    lio_uring_params p;
+    lc_bytes_fill(&p, 0, sizeof p);
+    p.sq_entries = SQ;
+    p.cq_entries = CQ;
+    p.features = 0xffff;   /* each feature to Linux 6.12's */
+    p.sq_off.head = 0;
+    p.sq_off.tail = 4;
+    p.cq_off.head = 8;
+    p.cq_off.tail = 12;
+    p.sq_off.ring_mask = 16;
+    p.cq_off.ring_mask = 20;
+    p.sq_off.ring_entries = 24;
+    p.cq_off.ring_entries = 28;
+    p.sq_off.dropped = 32;
+    p.sq_off.flags = 36;
+    p.cq_off.flags = 40;
+    p.cq_off.overflow = 44;
+    p.cq_off.cqes = LINUX_CQES;
+    p.sq_off.array = LINUX_ARRAY;
+    return p;
+}
+
+static void fake_reset(void) {
+    lc_bytes_fill(&fake, 0, sizeof fake);
+    fake.report = linux_report();
+    fake.enter_result = -1;
+    fake.closed_fd = -1;
+}
+
+static uint32_t *fake_field(uint32_t offset) {
+    return (uint32_t *)(fake_queues + offset);
+}
+
+static lc_sysret fake_setup(uint32_t entries, lio_uring_params *params) {
+    fake.setup_entries = entries;
+    fake.setup_flags = params->flags;
+    fake.setup_cq_entries = params->cq_entries;
+    if (fake.setup_result < 0) return fake.setup_result;
+    uint32_t flags = params->flags;
+    *params = fake.report;
+    params->flags = flags;
+    return FAKE_FD;
+}
+
+/* The queues as the kernel writes them at set-up, where the report puts
+ * them, and the one value it is told to get wrong */
+static void fake_write_queues(void) {
+    const lio_uring_params *p = &fake.report;
+    lc_bytes_fill(fake_queues, 0, sizeof fake_queues);
+    *fake_field(p->sq_off.ring_mask) = SQ - 1;
+    *fake_field(p->sq_off.ring_entries) = SQ;
+    *fake_field(p->cq_off.ring_mask) = CQ - 1;
+    *fake_field(p->cq_off.ring_entries) = CQ;
+    *fake_field(p->sq_off.head) = fake.first_index;
+    *fake_field(p->sq_off.tail) = fake.first_index;
+    *fake_field(p->cq_off.head) = fake.first_index;
+    *fake_field(p->cq_off.tail) = fake.first_index;
+    switch (fake.wrong) {
+    case WRONG_NONE:       break;
+    case WRONG_SQ_MASK:    *fake_field(p->sq_off.ring_mask) = 2 * SQ - 1; break;
+    case WRONG_SQ_ENTRIES: *fake_field(p->sq_off.ring_entries) = 2 * SQ; break;
+    case WRONG_CQ_MASK:    *fake_field(p->cq_off.ring_mask) = 2 * CQ - 1; break;
+    case WRONG_CQ_ENTRIES: *fake_field(p->cq_off.ring_entries) = CQ / 2; break;
+    case WRONG_SQ_TAIL:    *fake_field(p->sq_off.tail) = fake.first_index + 1; break;
+    case WRONG_CQ_TAIL:    *fake_field(p->cq_off.tail) = fake.first_index + 1; break;
+    }
+}
+
+static lc_result_ptr fake_map(int32_t fd, size_t length, uint64_t offset) {
+    (void)fd;
+    int32_t which = fake.maps++;
+    if (which < 2) {
+        fake.mapped_length[which] = length;
+        fake.mapped_offset[which] = offset;
+    }
+    if (fake.map_fails == which + 1) return lc_err_ptr(fake.map_error);
+    void *at = NULL;
+    if (offset == LIO_IORING_OFF_SQ_RING && length <= sizeof fake_queues) {
+        fake_write_queues();
+        at = fake_queues;
+    } else if (offset == LIO_IORING_OFF_SQES && length <= sizeof fake_sqes) {
+        at = fake_sqes;
+    } else {
+        return lc_err_ptr(LC_ERR_NOMEM);   /* more than a kernel's ring maps */
+    }
+    if (which < 2) fake.mapped[which] = at;
+    return lc_ok_ptr(at);
+}
+
+static void fake_unmap(void *address, size_t length) {
+    int32_t which = fake.unmaps++;
+    if (which < 2) {
+        fake.unmapped[which] = address;
+        fake.unmapped_length[which] = length;
+    }
+}
+
+static void fake_close(int32_t fd) {
+    fake.closes++;
+    fake.closed_fd = fd;
+}
+
+/* An enter: it takes what it is offered, when it is told to, and gives
+ * what it is told to, or the count it was offered */
+static lc_sysret fake_enter(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
+    (void)fd;
+    if (fake.enters < 8) {
+        fake.enter_args[fake.enters][0] = to_submit;
+        fake.enter_args[fake.enters][1] = min_complete;
+        fake.enter_args[fake.enters][2] = flags;
+    }
+    fake.enters++;
+    if (fake.consume) {
+        uint32_t *head = fake_field(fake.report.sq_off.head);
+        __atomic_store_n(head, *head + to_submit, __ATOMIC_RELEASE);
+    }
+    return fake.enter_result != -1 ? fake.enter_result : (lc_sysret)to_submit;
+}
+
+static lc_sysret fake_register(int32_t fd, uint32_t opcode, void *arg, uint32_t nr_args) {
+    (void)fd;
+    (void)arg;
+    (void)nr_args;
+    fake.registers++;
+    fake.register_opcode = opcode;
+    return 0;
+}
+
+static const lio_ring_kernel fake_kernel = {
+    .setup         = fake_setup,
+    .enter         = fake_enter,
+    .register_ring = fake_register,
+    .map           = fake_map,
+    .unmap         = fake_unmap,
+    .close         = fake_close,
+};
+
+/* Completions the kernel posts: count of them, tagged from tag up */
+static void fake_post(uint32_t count, uint64_t tag) {
+    const lio_uring_params *p = &fake.report;
+    lio_uring_cqe *cqes = (lio_uring_cqe *)(fake_queues + p->cq_off.cqes);
+    uint32_t *tail = fake_field(p->cq_off.tail);
+    uint32_t at = *tail;
+    for (uint32_t i = 0; i < count; i++)
+        cqes[(at + i) & (CQ - 1)] = (lio_uring_cqe){ .user_data = tag + i, .res = (int32_t)i, .flags = 0 };
+    __atomic_store_n(tail, at + count, __ATOMIC_RELEASE);
+}
+
+/* A ring on the test's kernel, set up as Linux would */
+static void fake_ring(lio_ring *ring) {
+    TEST_REQUIRE_EQ(lio_ring_setup(ring, &fake_kernel, SQ, CQ), 0);
+}
+
+/* ===== Set-up on a report that fits ===== */
+
+static void test_ring_is_set_up_as_reported(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    const uint32_t flags = LIO_IORING_SETUP_SINGLE_ISSUER | LIO_IORING_SETUP_DEFER_TASKRUN |
+                           LIO_IORING_SETUP_SUBMIT_ALL | LIO_IORING_SETUP_CQSIZE | LIO_IORING_SETUP_R_DISABLED;
+    TEST_ASSERT_EQ(fake.setup_flags, flags);
+    TEST_ASSERT_EQ(fake.setup_entries, (uint32_t)SQ);
+    TEST_ASSERT_EQ(fake.setup_cq_entries, (uint32_t)CQ);
+    TEST_ASSERT_EQ(ring.fd, FAKE_FD);
+    TEST_ASSERT(!ring.enabled);
+    TEST_ASSERT_EQ(fake.maps, 2);
+    TEST_ASSERT_EQ(fake.mapped_offset[0], LIO_IORING_OFF_SQ_RING);
+    TEST_ASSERT_EQ(fake.mapped_length[0], (size_t)LINUX_SIZE);
+    TEST_ASSERT_EQ(fake.mapped_offset[1], LIO_IORING_OFF_SQES);
+    TEST_ASSERT_EQ(fake.mapped_length[1], (size_t)(SQ * 64));
+    const uint32_t *array = fake_field(fake.report.sq_off.array);
+    int32_t not_identity = 0;
+    for (uint32_t i = 0; i < SQ; i++)
+        if (array[i] != i) not_identity++;
+    TEST_ASSERT_EQ(not_identity, 0);   /* each entry names the SQE of its index */
+
+    TEST_ASSERT_EQ(lio_ring_enable(&ring), 0);
+    TEST_ASSERT(ring.enabled);
+    TEST_ASSERT_EQ(ring.issuer, lc_kernel_get_thread_id());
+    TEST_ASSERT_EQ(fake.registers, 1);
+    TEST_ASSERT_EQ(fake.register_opcode, (uint32_t)LIO_IORING_REGISTER_ENABLE_RINGS);
+
+    lio_ring_close(&ring);
+    TEST_ASSERT_EQ(fake.closes, 1);
+    TEST_ASSERT_EQ(fake.closed_fd, FAKE_FD);
+    TEST_ASSERT_EQ(fake.unmaps, 2);
+    TEST_ASSERT(fake.unmapped[0] == (void *)fake_sqes && fake.unmapped_length[0] == (size_t)(SQ * 64));
+    TEST_ASSERT(fake.unmapped[1] == (void *)fake_queues && fake.unmapped_length[1] == fake.mapped_length[0]);
+    TEST_ASSERT_EQ(ring.fd, -1);
+    lio_ring_close(&ring);   /* a second close does nothing */
+    TEST_ASSERT_EQ(fake.closes, 1);
+}
+
+/* ===== Set-up on a report that does not fit =====
+ *
+ * Each case changes one thing of what the kernel reports, or of what it
+ * writes in the mapping, and the set-up must refuse it with
+ * LC_ERR_OPNOTSUPP, close the fd once, and leave nothing mapped: a report
+ * is checked before the ring maps anything, and the values in the mapping
+ * before the ring uses any. */
+
+typedef struct {
+    const char *name;
+    void (*change)(lio_uring_params *p);
+    fake_wrong wrong;
+} bad_case;
+
+static void no_nodrop(lio_uring_params *p)          { p->features &= ~LIO_IORING_FEAT_NODROP; }
+static void no_single_mmap(lio_uring_params *p)     { p->features &= ~LIO_IORING_FEAT_SINGLE_MMAP; }
+static void fewer_sqes(lio_uring_params *p)         { p->sq_entries = SQ / 2; }
+static void more_sqes(lio_uring_params *p)          { p->sq_entries = SQ * 2; }
+static void fewer_cqes(lio_uring_params *p)         { p->cq_entries = CQ / 2; }
+static void more_cqes(lio_uring_params *p)          { p->cq_entries = CQ * 2; }
+static void sq_head_unaligned(lio_uring_params *p)  { p->sq_off.head = 2; }
+static void sq_tail_at_the_end(lio_uring_params *p) { p->sq_off.tail = p->sq_off.array + SQ * 4; }
+static void cq_tail_far_off(lio_uring_params *p)    { p->cq_off.tail = 0xFFFFFFFC; }
+static void cq_head_far_off(lio_uring_params *p)    { p->cq_off.head = 0x7FFFFFFC; }
+static void sq_mask_in_the_cqes(lio_uring_params *p) { p->sq_off.ring_mask = p->cq_off.cqes + 64; }
+static void cq_head_in_the_array(lio_uring_params *p) { p->cq_off.head = p->sq_off.array + 8; }
+static void sq_head_on_cq_tail(lio_uring_params *p) { p->sq_off.head = p->cq_off.tail; }
+static void mask_on_entries(lio_uring_params *p)    { p->cq_off.ring_entries = p->cq_off.ring_mask; }
+static void array_unaligned(lio_uring_params *p)    { p->sq_off.array += 2; }
+static void cqes_unaligned(lio_uring_params *p)     { p->cq_off.cqes += 4; p->sq_off.array += 8; }
+static void array_in_the_cqes(lio_uring_params *p)  { p->sq_off.array = p->cq_off.cqes + 1024; }
+static void array_far_off(lio_uring_params *p)      { p->sq_off.array = 0xFFFFF000; }
+static void cqes_far_off(lio_uring_params *p)       { p->cq_off.cqes = 0x80000000; }
+static void header_too_large(lio_uring_params *p) {
+    p->cq_off.cqes = LIO_RING_HEADER_MAX + 64;
+    p->sq_off.array = p->cq_off.cqes + CQ * 16 + LIO_RING_ALIGN_MAX;
+}
+
+static const bad_case bad_cases[] = {
+    { "no IORING_FEAT_NODROP", no_nodrop, WRONG_NONE },
+    { "no IORING_FEAT_SINGLE_MMAP", no_single_mmap, WRONG_NONE },
+    { "fewer SQEs than asked", fewer_sqes, WRONG_NONE },
+    { "more SQEs than asked", more_sqes, WRONG_NONE },
+    { "fewer completions than asked", fewer_cqes, WRONG_NONE },
+    { "more completions than asked", more_cqes, WRONG_NONE },
+    { "the SQ head unaligned", sq_head_unaligned, WRONG_NONE },
+    { "the SQ tail past the mapping's end", sq_tail_at_the_end, WRONG_NONE },
+    { "the CQ tail 4 GiB off", cq_tail_far_off, WRONG_NONE },
+    { "the CQ head 2 GiB off", cq_head_far_off, WRONG_NONE },
+    { "the SQ mask inside the completions", sq_mask_in_the_cqes, WRONG_NONE },
+    { "the CQ head inside the SQ array", cq_head_in_the_array, WRONG_NONE },
+    { "the SQ head where the CQ tail is", sq_head_on_cq_tail, WRONG_NONE },
+    { "the CQ entries where the CQ mask is", mask_on_entries, WRONG_NONE },
+    { "the SQ array unaligned", array_unaligned, WRONG_NONE },
+    { "the completions unaligned", cqes_unaligned, WRONG_NONE },
+    { "the SQ array inside the completions", array_in_the_cqes, WRONG_NONE },
+    { "the SQ array 4 GiB off", array_far_off, WRONG_NONE },
+    { "the completions 2 GiB off", cqes_far_off, WRONG_NONE },
+    { "a header larger than a page", header_too_large, WRONG_NONE },
+    { "the SQ mask written wrong", NULL, WRONG_SQ_MASK },
+    { "the SQ entries written wrong", NULL, WRONG_SQ_ENTRIES },
+    { "the CQ mask written wrong", NULL, WRONG_CQ_MASK },
+    { "the CQ entries written wrong", NULL, WRONG_CQ_ENTRIES },
+    { "SQEs in the queue already", NULL, WRONG_SQ_TAIL },
+    { "completions in the queue already", NULL, WRONG_CQ_TAIL },
+};
+
+static void say(const char *text) {
+    lc_print_string(TEST_FD, text, lc_string_length(text));
+}
+
+static void test_ring_refuses_each_report_that_does_not_fit(void) {
+    int32_t wrong = 0;
+    for (size_t i = 0; i < sizeof bad_cases / sizeof bad_cases[0]; i++) {
+        const bad_case *c = &bad_cases[i];
+        fake_reset();
+        if (c->change) c->change(&fake.report);
+        fake.wrong = c->wrong;
+        lio_ring ring;
+        int32_t got = lio_ring_setup(&ring, &fake_kernel, SQ, CQ);
+        bool mapped_before_the_check = c->change != NULL && fake.maps != 0;
+        bool refused = got == LC_ERR_OPNOTSUPP && fake.closes == 1 && fake.closed_fd == FAKE_FD &&
+                       fake.unmaps == fake.maps && !mapped_before_the_check && ring.fd == -1;
+        if (fake.maps == 2)
+            refused = refused && fake.unmapped[0] == fake.mapped[1] && fake.unmapped[1] == fake.mapped[0];
+        if (!refused) {
+            wrong++;
+            say("  not refused as it should be: ");
+            say(c->name);
+            say(": got ");
+            lc_print_signed(TEST_FD, got);
+            say(", fd closed ");
+            lc_print_signed(TEST_FD, fake.closes);
+            say(" times, ");
+            lc_print_signed(TEST_FD, fake.maps);
+            say(" mapped, ");
+            lc_print_signed(TEST_FD, fake.unmaps);
+            say(" unmapped\n");
+        }
+    }
+    TEST_ASSERT_EQ(wrong, 0);
+}
+
+/* What io_uring_setup refuses, and a mapping that cannot be made */
+static void test_ring_set_up_errors(void) {
+    lio_ring ring;
+    fake_reset();
+    fake.setup_result = -LC_ERR_INVAL;   /* a flag before its kernel */
+    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), LC_ERR_OPNOTSUPP);
+    TEST_ASSERT_EQ(fake.maps, 0);
+    TEST_ASSERT_EQ(fake.closes, 0);
+    const int32_t passed[] = { LC_ERR_NOSYS, LC_ERR_PERM, LC_ERR_MFILE, LC_ERR_NOMEM };
+    for (size_t i = 0; i < 4; i++) {
+        fake_reset();
+        fake.setup_result = -passed[i];
+        TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), passed[i]);
+        TEST_ASSERT_EQ(fake.closes, 0);
+        TEST_ASSERT_EQ(ring.fd, -1);
+    }
+
+    fake_reset();
+    fake.map_fails = 1;
+    fake.map_error = LC_ERR_NOMEM;
+    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(fake.closes, 1);
+    TEST_ASSERT_EQ(fake.unmaps, 0);
+
+    fake_reset();
+    fake.map_fails = 2;
+    fake.map_error = LC_ERR_AGAIN;   /* as madvise(MADV_DONTFORK) can */
+    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(fake.closes, 1);
+    TEST_ASSERT_EQ(fake.unmaps, 1);
+    TEST_ASSERT(fake.unmapped[0] == (void *)fake_queues);
+    TEST_ASSERT_EQ(ring.fd, -1);
+}
+
+/* The fds open, of the first 256 */
+static int32_t open_fds(void) {
+    int32_t count = 0;
+    for (int32_t fd = 0; fd < 256; fd++)
+        if (lc_kernel_fcntl(fd, F_GETFD, 0) >= 0) count++;
+    return count;
+}
+
+/* A loop made on such a kernel is not made, and holds nothing; one made
+ * on a kernel that fits closes its ring as it is destroyed. */
+static void test_ring_a_loop_on_a_report_that_does_not_fit(void) {
+    int32_t before = open_fds();
+    fake_reset();
+    array_in_the_cqes(&fake.report);
+    lc_result_ptr made = lio_loop_create_on(&fake_kernel);
+    TEST_ASSERT_EQ(made.error, LC_ERR_OPNOTSUPP);
+    TEST_ASSERT_NULL(made.value);
+    TEST_ASSERT_EQ(fake.closes, 1);
+    TEST_ASSERT_EQ(open_fds(), before);
+
+    fake_reset();
+    made = lio_loop_create_on(&fake_kernel);
+    TEST_REQUIRE_PTR_OK(made);
+    TEST_ASSERT_EQ(lio_loop_ring(made.value)->fd, FAKE_FD);
+    TEST_ASSERT_EQ(open_fds(), before + 1);   /* its eventfd */
+    lio_loop_destroy(made.value);
+    TEST_ASSERT_EQ(fake.closes, 1);
+    TEST_ASSERT_EQ(fake.unmaps, 2);
+    TEST_ASSERT_EQ(open_fds(), before);
+}
+
+/* ===== The indexes the kernel writes ===== */
+
+static uint32_t *cq_tail(void) {
+    return fake_field(fake.report.cq_off.tail);
+}
+
+static uint32_t *sq_head(void) {
+    return fake_field(fake.report.sq_off.head);
+}
+
+/* Completions waiting up to the queue's entries are taken; one more stops
+ * the program. */
+static void test_ring_completions_up_to_the_queues_entries(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    fake_post(CQ, 1);
+    TEST_ASSERT_EQ(lio_ring_ready(&ring), (uint32_t)CQ);
+    lio_uring_cqe got[64];
+    TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 64), 64u);
+    TEST_ASSERT_EQ(got[0].user_data, 1u);
+    TEST_ASSERT_EQ(got[63].user_data, 64u);
+    TEST_ASSERT_EQ(got[63].res, 63);
+    TEST_ASSERT_EQ(*fake_field(fake.report.cq_off.head), 64u);   /* given back */
+    TEST_ASSERT_EQ(lio_ring_ready(&ring), (uint32_t)(CQ - 64));
+}
+
+static void test_ring_a_cq_tail_past_the_entries_stops_the_program(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    *cq_tail() = CQ + 1;
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    (void)lio_ring_ready(&ring);
+}
+
+static void test_ring_a_cq_tail_behind_the_head_stops_the_program(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    fake_post(8, 1);
+    lio_uring_cqe got[8];
+    TEST_REQUIRE_EQ(lio_ring_reap(&ring, got, 8), 8u);
+    *cq_tail() = 7;
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    lio_uring_cqe more[1];
+    (void)lio_ring_reap(&ring, more, 1);
+}
+
+/* Each SQE staged, published and taken: the head moves up to the tail
+ * the ring published, and no further. */
+static void test_ring_an_sq_head_up_to_the_tail(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    for (uint32_t i = 0; i < 3; i++) TEST_ASSERT(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, i));
+    TEST_ASSERT_EQ(lio_ring_submit(&ring), (lc_sysret)3);
+    *sq_head() = 3;   /* the kernel took them */
+    TEST_ASSERT(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 3));
+    TEST_ASSERT_EQ(ring.head, 3u);
+    const lio_uring_sqe *sqe = &fake_sqes[3];
+    TEST_ASSERT_EQ(sqe->opcode, LIO_IORING_OP_READ);
+    TEST_ASSERT_EQ(sqe->fd, 5);
+    TEST_ASSERT_EQ(sqe->len, 8u);
+    TEST_ASSERT_EQ(sqe->user_data, 3u);
+}
+
+static void test_ring_an_sq_head_past_the_tail_stops_the_program(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 1));
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 2));
+    TEST_REQUIRE_EQ(lio_ring_submit(&ring), (lc_sysret)2);
+    *sq_head() = 3;   /* one past what was published */
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    (void)lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 3);
+}
+
+static void test_ring_an_sq_head_that_moves_back_stops_the_program(void) {
+    fake_reset();
+    fake.consume = true;
+    lio_ring ring;
+    fake_ring(&ring);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 1));
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 2));
+    TEST_REQUIRE_EQ(lio_ring_submit(&ring), (lc_sysret)2);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 3));   /* reads the head, 2 */
+    *sq_head() = 1;
+    TEST_EXPECT_SIGNAL(LC_SIGABRT);
+    (void)lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 4);
+}
+
+/* Indexes that wrap past 2^32: a ring whose queues start just below it
+ * stages, submits and reaps across it as anywhere else. */
+static void test_ring_indexes_wrap(void) {
+    fake_reset();
+    fake.consume = true;
+    fake.first_index = 0xFFFFFFF0;
+    lio_ring ring;
+    fake_ring(&ring);
+    for (uint32_t round = 0; round < 4; round++) {
+        for (uint32_t i = 0; i < 16; i++) TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, i));
+        TEST_REQUIRE_EQ(lio_ring_submit(&ring), (lc_sysret)16);
+        fake_post(16, 100);
+        lio_uring_cqe got[16];
+        TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 16), 16u);
+        TEST_ASSERT_EQ(got[15].user_data, 115u);
+    }
+    TEST_ASSERT_EQ(ring.in_flight, 0u);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 0));   /* reads the head */
+    TEST_ASSERT_EQ(ring.head, 0xFFFFFFF0u + 64);
+}
+
+/* ===== Room ===== */
+
+/* The submission queue holds 512 SQEs between enters; the ring stages no
+ * more than the completion queue's 4,096 entries have room for, however
+ * many the kernel has taken, until completions are reaped. */
+static void test_ring_stages_what_its_queues_have_room_for(void) {
+    fake_reset();
+    fake.consume = true;
+    lio_ring ring;
+    fake_ring(&ring);
+    for (uint32_t i = 0; i < SQ; i++) TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, i));
+    TEST_ASSERT(!lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, SQ));   /* the SQ is full */
+    TEST_ASSERT_EQ(lio_ring_submit(&ring), (lc_sysret)SQ);
+    uint32_t staged = SQ;
+    while (staged < CQ) {
+        if (!lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, staged)) {
+            TEST_REQUIRE_EQ(lio_ring_submit(&ring), (lc_sysret)SQ);
+            continue;
+        }
+        staged++;
+    }
+    TEST_ASSERT_EQ(lio_ring_submit(&ring), (lc_sysret)SQ);
+    TEST_ASSERT_EQ(ring.in_flight, (uint32_t)CQ);
+    TEST_ASSERT(!lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, CQ));   /* no room for its completion */
+    fake_post(1, 0);
+    lio_uring_cqe got[1];
+    TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 1), 1u);
+    TEST_ASSERT(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, CQ));
+    TEST_ASSERT(!lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, CQ + 1));
+}
+
+/* A completion that no SQE of the ring's made, as another ring can send
+ * one, is reaped, and the count of what is in flight does not wrap. */
+static void test_ring_counts_no_completion_it_did_not_ask_for(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 1));
+    fake_post(3, 1);
+    lio_uring_cqe got[4];
+    TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 4), 3u);
+    TEST_ASSERT_EQ(ring.in_flight, 0u);
+}
+
+/* ===== Enters ===== */
+
+static void test_ring_enters_once_to_submit_and_wait(void) {
+    fake_reset();
+    fake.consume = true;
+    lio_ring ring;
+    fake_ring(&ring);
+    for (uint32_t i = 0; i < 3; i++) TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, i));
+    TEST_ASSERT_EQ(lio_ring_submit_and_wait(&ring), 0);
+    TEST_ASSERT_EQ(fake.enters, 1);
+    TEST_ASSERT_EQ(fake.enter_args[0][0], 3u);   /* submits what is staged */
+    TEST_ASSERT_EQ(fake.enter_args[0][1], 1u);   /* and waits for one */
+    TEST_ASSERT_EQ(fake.enter_args[0][2], LIO_IORING_ENTER_GETEVENTS);
+    TEST_ASSERT_EQ(ring.enters, 1u);
+
+    /* With a completion waiting, none: what is staged waits for the next */
+    fake_post(1, 7);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 3));
+    TEST_ASSERT_EQ(lio_ring_submit_and_wait(&ring), 0);
+    TEST_ASSERT_EQ(fake.enters, 1);
+    lio_uring_cqe got[1];
+    TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 1), 1u);
+    TEST_ASSERT_EQ(lio_ring_submit_and_wait(&ring), 0);
+    TEST_ASSERT_EQ(fake.enters, 2);
+    TEST_ASSERT_EQ(fake.enter_args[1][0], 1u);
+
+    /* A signal: its error, and no other enter */
+    fake.enter_result = -LC_ERR_INTR;
+    TEST_ASSERT_EQ(lio_ring_submit_and_wait(&ring), -LC_ERR_INTR);
+    TEST_ASSERT_EQ(fake.enters, 3);
+
+    /* A submission the kernel refuses: one more enter, which submits
+     * nothing and waits for nothing, to run the completions due */
+    fake.consume = false;
+    fake.enter_result = -LC_ERR_AGAIN;
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 4));
+    TEST_ASSERT_EQ(lio_ring_submit_and_wait(&ring), -LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(fake.enters, 5);
+    TEST_ASSERT_EQ(fake.enter_args[3][0], 1u);
+    TEST_ASSERT_EQ(fake.enter_args[4][0], 0u);
+    TEST_ASSERT_EQ(fake.enter_args[4][1], 0u);
+    TEST_ASSERT_EQ(fake.enter_args[4][2], LIO_IORING_ENTER_GETEVENTS);
+    TEST_ASSERT_EQ(ring.enters, 5u);
+}
+
+/* lio_ring_submit makes room: it submits what is staged, without
+ * waiting, or makes no enter with nothing staged; lio_ring_probe submits
+ * nothing and waits for nothing. */
+static void test_ring_submits_without_waiting(void) {
+    fake_reset();
+    fake.consume = true;
+    lio_ring ring;
+    fake_ring(&ring);
+    TEST_ASSERT_EQ(lio_ring_submit(&ring), 0);
+    TEST_ASSERT_EQ(fake.enters, 0);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 1));
+    TEST_ASSERT_EQ(lio_ring_submit(&ring), (lc_sysret)1);
+    TEST_ASSERT_EQ(fake.enters, 1);
+    TEST_ASSERT_EQ(fake.enter_args[0][0], 1u);
+    TEST_ASSERT_EQ(fake.enter_args[0][1], 0u);
+    TEST_ASSERT_EQ(lio_ring_probe(&ring), 0);
+    TEST_ASSERT_EQ(fake.enter_args[1][0], 0u);
+    TEST_ASSERT_EQ(fake.enter_args[1][1], 0u);
+    TEST_ASSERT_EQ(fake.enter_args[1][2], LIO_IORING_ENTER_GETEVENTS);
+}
+
+/* ===== On Linux ===== */
+
+static bool have_ring;   /* io_uring with the flags of Linux 6.1 */
+#define NO_RING "io_uring with the flags of Linux 6.1 not available"
+
+/* The ring's mappings in /proc/self/maps */
+static int32_t ring_mappings(void) {
+    static char maps[1 << 16];
+    lc_sysret fd = lc_kernel_open_file("/proc/self/maps", O_RDONLY, 0);
+    if (fd < 0) return -1;
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, maps, sizeof maps);
+    lc_kernel_close_file((int32_t)fd);
+    if (n <= 0 || n == (lc_sysret)sizeof maps) return -1;
+    int32_t count = 0;
+    for (int64_t i = 0; i + 10 <= n; i++)
+        if (lc_string_equal(maps + i, 10, "[io_uring]", 10)) count++;
+    return count;
+}
+
+/* A ring on Linux, enabled on this thread */
+static void linux_ring(lio_ring *ring) {
+    TEST_REQUIRE_EQ(lio_ring_setup(ring, &lio_ring_linux, SQ, CQ), 0);
+    TEST_REQUIRE_EQ(lio_ring_enable(ring), 0);
+}
+
+/* Waits for count completions, 2 s at most, into got */
+static uint32_t linux_wait(lio_ring *ring, lio_uring_cqe *got, uint32_t count) {
+    uint32_t have = 0;
+    int64_t start = lc_time_now_monotonic();
+    while (have < count && lc_time_now_monotonic() - start < 2000000000) {
+        lc_sysret entered = lio_ring_submit_and_wait(ring);
+        if (entered < 0 && entered != -LC_ERR_INTR) break;
+        have += lio_ring_reap(ring, got + have, count - have);
+    }
+    return have;
+}
+
+static void test_ring_on_linux_reads_a_pipe_and_times_out(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    lio_ring ring;
+    linux_ring(&ring);
+    int32_t pipe[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(pipe, O_CLOEXEC), 0);
+    char buf[16];
+    lc_bytes_fill(buf, 0, sizeof buf);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, pipe[0], (uint64_t)(uintptr_t)buf, sizeof buf, 0, 41));
+    TEST_REQUIRE_EQ(lc_kernel_write_bytes(pipe[1], "ring", 4), 4);
+    lio_uring_cqe got[2];
+    TEST_ASSERT_EQ(linux_wait(&ring, got, 1), 1u);
+    TEST_ASSERT_EQ(got[0].user_data, 41u);
+    TEST_ASSERT_EQ(got[0].res, 4);
+    TEST_ASSERT(lc_string_equal(buf, 4, "ring", 4));
+
+    lio_timespec ms = { 0, 1000000 };
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_TIMEOUT, -1, (uint64_t)(uintptr_t)&ms, 1, 0, 42));
+    TEST_ASSERT_EQ(linux_wait(&ring, got, 1), 1u);
+    TEST_ASSERT_EQ(got[0].user_data, 42u);
+    TEST_ASSERT_EQ(got[0].res, -LC_ERR_TIME);
+    TEST_ASSERT_EQ(ring.in_flight, 0u);
+    lc_kernel_close_file(pipe[0]);
+    lc_kernel_close_file(pipe[1]);
+    lio_ring_close(&ring);
+}
+
+/* The ring is no thread's until it is enabled, and then its enabler's:
+ * the kernel refuses an enter of a disabled ring with EBADFD, and one
+ * that waits, of a thread that is not the issuer, with EEXIST. */
+static lio_ring threads_ring;
+static _Atomic(int32_t) enabled_there, probed_there, release_there;
+
+static int32_t enable_and_probe(void *arg) {
+    (void)arg;
+    atomic_store(&enabled_there, lio_ring_enable(&threads_ring) == 0 ? 1 : -1);
+    atomic_store(&probed_there, (int32_t)lio_ring_probe(&threads_ring) == 0 ? 1 : -1);
+    while (!atomic_load(&release_there)) lc_time_sleep_milliseconds(1);
+    return 0;
+}
+
+static void test_ring_on_linux_takes_enters_of_its_issuer_only(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    TEST_REQUIRE_EQ(lio_ring_setup(&threads_ring, &lio_ring_linux, SQ, CQ), 0);
+    TEST_ASSERT_EQ(lio_ring_probe(&threads_ring), -LC_ERR_BADFD);   /* disabled */
+    lc_thread other;
+    TEST_REQUIRE_OK(lc_thread_create(&other, enable_and_probe, NULL));
+    for (int i = 0; i < 2000 && atomic_load(&probed_there) == 0; i++) lc_time_sleep_milliseconds(1);
+    TEST_ASSERT_EQ(atomic_load(&enabled_there), 1);
+    TEST_ASSERT_EQ(atomic_load(&probed_there), 1);
+    TEST_ASSERT_NEQ(threads_ring.issuer, lc_kernel_get_thread_id());
+    TEST_ASSERT_EQ(lio_ring_probe(&threads_ring), -LC_ERR_EXIST);   /* not this thread's */
+    atomic_store(&release_there, 1);
+    lc_thread_join(&other);
+    TEST_ASSERT_EQ(lio_ring_probe(&threads_ring), -LC_ERR_EXIST);   /* nor once the issuer has gone */
+    lio_ring_close(&threads_ring);
+}
+
+/* Its fd is close-on-exec, and a child of fork has none of its mappings */
+static int32_t child_without_the_mappings(void) {
+    return ring_mappings() == 0 ? 0 : 10;
+}
+
+static void test_ring_on_linux_reaches_no_child(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    int32_t before = ring_mappings();
+    TEST_REQUIRE(before >= 0);
+    lio_ring ring;
+    linux_ring(&ring);
+    TEST_ASSERT_EQ(lc_kernel_fcntl(ring.fd, F_GETFD, 0), (lc_sysret)FD_CLOEXEC);
+    TEST_ASSERT_EQ(ring_mappings(), before + 2);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(child_without_the_mappings());
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status & 0x7f, 0);
+    TEST_ASSERT_EQ((status >> 8) & 0xff, 0);
+    lio_ring_close(&ring);
+    TEST_ASSERT_EQ(ring_mappings(), before);
+}
+
+#ifdef LC_FAULTINJECT
+
+/* A mapping that cannot be marked MADV_DONTFORK is not kept, nor is the
+ * ring: the set-up gives madvise's errno, with nothing left open or
+ * mapped, for the first mapping and for the second. */
+static void test_ring_on_linux_keeps_no_mapping_a_child_would_get(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    int32_t mappings = ring_mappings(), fds = open_fds();
+    TEST_REQUIRE(mappings >= 0);
+    for (uint32_t nth = 1; nth <= 2; nth++) {
+        lc_fault_rule refuse = { .nr = SYS_madvise, .nth = nth, .count = 1, .error = LC_ERR_AGAIN };
+        lc_result rule = lc_fault_arm(&refuse);
+        TEST_REQUIRE_OK(rule);
+        lio_ring ring;
+        int32_t got = lio_ring_setup(&ring, &lio_ring_linux, SQ, CQ);
+        uint64_t hits = lc_fault_hits(rule.value);
+        lc_fault_disarm(rule.value);
+        TEST_ASSERT_EQ(hits, 1u);
+        TEST_ASSERT_EQ(got, LC_ERR_AGAIN);
+        TEST_ASSERT_EQ(ring.fd, -1);
+        TEST_ASSERT_EQ(ring_mappings(), mappings);
+        TEST_ASSERT_EQ(open_fds(), fds);
+    }
+}
+
+#endif /* LC_FAULTINJECT */
+
+int main(int argc, char **argv, char **envp) {
+    (void)envp;
+    test_init(argc, argv);
+
+    lio_ring probe;
+    have_ring = lio_ring_setup(&probe, &lio_ring_linux, SQ, CQ) == 0;
+    if (have_ring) lio_ring_close(&probe);
+
+    TEST_RUN(test_ring_is_set_up_as_reported);
+    TEST_RUN(test_ring_refuses_each_report_that_does_not_fit);
+    TEST_RUN(test_ring_set_up_errors);
+    TEST_RUN(test_ring_a_loop_on_a_report_that_does_not_fit);
+    TEST_RUN(test_ring_completions_up_to_the_queues_entries);
+    TEST_RUN(test_ring_a_cq_tail_past_the_entries_stops_the_program);
+    TEST_RUN(test_ring_a_cq_tail_behind_the_head_stops_the_program);
+    TEST_RUN(test_ring_an_sq_head_up_to_the_tail);
+    TEST_RUN(test_ring_an_sq_head_past_the_tail_stops_the_program);
+    TEST_RUN(test_ring_an_sq_head_that_moves_back_stops_the_program);
+    TEST_RUN(test_ring_indexes_wrap);
+    TEST_RUN(test_ring_stages_what_its_queues_have_room_for);
+    TEST_RUN(test_ring_counts_no_completion_it_did_not_ask_for);
+    TEST_RUN(test_ring_enters_once_to_submit_and_wait);
+    TEST_RUN(test_ring_submits_without_waiting);
+    TEST_RUN(test_ring_on_linux_reads_a_pipe_and_times_out);
+    TEST_RUN(test_ring_on_linux_takes_enters_of_its_issuer_only);
+    TEST_RUN(test_ring_on_linux_reaches_no_child);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_ring_on_linux_keeps_no_mapping_a_child_would_get);
+#endif
+    return test_main();
+}

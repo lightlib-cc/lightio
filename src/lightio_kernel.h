@@ -1,11 +1,13 @@
 /*
  * lightio_kernel.h — lightio's own copies of the kernel values it uses that
- * lightc's public headers do not give: the io_uring opcodes it submits
- * through lc_async_submit_raw, which takes a raw opcode, the accept4 flag
- * of its accepts, and the timespec its timeouts read. They belong to
- * lightio, not to lightc: src/lightio.c includes lightc's public headers
- * and this file, and no other of src/. tests/abi_check.c checks each value,
- * and the timespec's layout, against the UAPI headers.
+ * lightc's public headers do not give: io_uring's structs, flags and
+ * opcodes, which src/ring.c sets the ring up with and src/lightio.c writes
+ * its requests with; the accept4 flag of its accepts, send's flag that
+ * keeps a peer's reset from raising SIGPIPE, the mmap flag of the ring's
+ * mappings, and the timespec its timeouts read. They belong to lightio,
+ * not to lightc: src/ring.c and src/lightio.c include lightc's public
+ * headers and this file. tests/abi_check.c checks each value, and each
+ * struct's layout, against the UAPI headers.
  *
  * The names have lightio's prefix, so that they clash neither with the
  * UAPI's nor with lightc's own, src/kernel.h's.
@@ -16,17 +18,136 @@
 
 #include <stdint.h>
 
+/* --- io_uring: the requests --- */
+
 /* The io_uring opcodes of <linux/io_uring.h> that lightio submits: a
- * timeout (Linux 5.4), an accept (5.5) and a cancel of a request in flight,
- * found by its user_data (5.5). */
+ * timeout (Linux 5.4), an accept (5.5), a cancel of a request in flight,
+ * found by its user_data (5.5), a read (5.6), of the loop's eventfd, and a
+ * send and a receive on a socket (5.6). */
 #define LIO_IORING_OP_TIMEOUT       11
 #define LIO_IORING_OP_ACCEPT        13
 #define LIO_IORING_OP_ASYNC_CANCEL  14
+#define LIO_IORING_OP_READ          22
+#define LIO_IORING_OP_SEND          26
+#define LIO_IORING_OP_RECV          27
+
+/* struct io_uring_sqe of <linux/io_uring.h>, 64 bytes: each field, named
+ * as its union's first member where the UAPI has a union. rw_flags is the
+ * opcode's own flags, as accept_flags, msg_flags or timeout_flags are. */
+typedef struct {
+    uint8_t  opcode;
+    uint8_t  flags;          /* IOSQE_* */
+    uint16_t ioprio;
+    int32_t  fd;
+    uint64_t off;
+    uint64_t addr;
+    uint32_t len;
+    uint32_t rw_flags;
+    uint64_t user_data;
+    uint16_t buf_index;
+    uint16_t personality;
+    int32_t  splice_fd_in;
+    uint64_t addr3;
+    uint64_t pad2;
+} lio_uring_sqe;
+
+/* struct io_uring_cqe, 16 bytes, as a ring set up without
+ * IORING_SETUP_CQE32 has it */
+typedef struct {
+    uint64_t user_data;
+    int32_t  res;
+    uint32_t flags;          /* IORING_CQE_F_* */
+} lio_uring_cqe;
+
+/* --- io_uring: the set-up --- */
+
+/* struct io_sqring_offsets and struct io_cqring_offsets: where each field
+ * of the queues is in the ring's mapping, as io_uring_setup reports it.
+ * The last field was resv2 before Linux 6.5, and is user_addr since. */
+typedef struct {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t ring_mask;
+    uint32_t ring_entries;
+    uint32_t flags;
+    uint32_t dropped;
+    uint32_t array;
+    uint32_t resv1;
+    uint64_t user_addr;
+} lio_sqring_offsets;
+
+typedef struct {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t ring_mask;
+    uint32_t ring_entries;
+    uint32_t overflow;
+    uint32_t cqes;
+    uint32_t flags;
+    uint32_t resv1;
+    uint64_t user_addr;
+} lio_cqring_offsets;
+
+/* struct io_uring_params, from which io_uring_setup reads the flags and
+ * the completion queue's size, and into which it writes the rest */
+typedef struct {
+    uint32_t sq_entries;
+    uint32_t cq_entries;
+    uint32_t flags;
+    uint32_t sq_thread_cpu;
+    uint32_t sq_thread_idle;
+    uint32_t features;
+    uint32_t wq_fd;
+    uint32_t resv[3];
+    lio_sqring_offsets sq_off;
+    lio_cqring_offsets cq_off;
+} lio_uring_params;
+
+/* The flags of io_uring_setup the ring is set up with: the completion
+ * queue's size given (Linux 5.5); the ring disabled until
+ * IORING_REGISTER_ENABLE_RINGS (5.10); every SQE an enter offers
+ * submitted, even after one that fails (5.18); one task the only one that
+ * may submit (6.0); and completions run only by that task, in an enter
+ * that waits for them (6.1). */
+#define LIO_IORING_SETUP_CQSIZE         (1U << 3)
+#define LIO_IORING_SETUP_R_DISABLED     (1U << 6)
+#define LIO_IORING_SETUP_SUBMIT_ALL     (1U << 7)
+#define LIO_IORING_SETUP_SINGLE_ISSUER  (1U << 12)
+#define LIO_IORING_SETUP_DEFER_TASKRUN  (1U << 13)
+
+/* The features the ring needs of io_uring_setup: the submission and the
+ * completion queues in one mapping (Linux 5.4), and no completion dropped
+ * when the completion queue is full (5.5). */
+#define LIO_IORING_FEAT_SINGLE_MMAP     (1U << 0)
+#define LIO_IORING_FEAT_NODROP          (1U << 1)
+
+/* The offsets that mmap of the ring's fd takes: the queues, and the SQEs */
+#define LIO_IORING_OFF_SQ_RING          0ULL
+#define LIO_IORING_OFF_SQES             0x10000000ULL
+
+/* io_uring_enter's flag that waits for min_complete completions */
+#define LIO_IORING_ENTER_GETEVENTS      (1U << 0)
+
+/* io_uring_register's opcode that enables a ring set up disabled (5.10),
+ * an enum of <linux/io_uring.h> */
+#define LIO_IORING_REGISTER_ENABLE_RINGS 12
+
+/* --- Sockets, memory and time --- */
 
 /* accept4's flag that makes the accepted socket close-on-exec, which an
  * IORING_OP_ACCEPT takes in its op flags. The kernel's include/linux/net.h,
  * which is not UAPI, defines SOCK_CLOEXEC as O_CLOEXEC. */
 #define LIO_SOCK_CLOEXEC            02000000
+
+/* send's flag that makes a send to a peer that has reset the connection
+ * fail with EPIPE, rather than raise SIGPIPE, which an IORING_OP_SEND takes
+ * in its op flags. The kernel's include/linux/socket.h, which is not UAPI,
+ * defines it, as 0x4000 on both arches. */
+#define LIO_MSG_NOSIGNAL            0x4000
+
+/* mmap's flag that faults the pages of a mapping in as it is made, which
+ * the ring's mappings take, as lightc's do */
+#define LIO_MAP_POPULATE            0x8000
 
 /* struct __kernel_timespec of <linux/time_types.h>, which an
  * IORING_OP_TIMEOUT reads at its addr: 64-bit seconds and nanoseconds on

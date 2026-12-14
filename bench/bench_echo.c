@@ -32,8 +32,8 @@
  * server's CPU near 100%, and the client's below it, say that the server
  * is the bottleneck, as the numbers mean it to be.
  *
- * The client is written on lightc's ring, lc_async, the one lightio's
- * loop runs on, as lightio accepts connections but makes none. Each client
+ * The client is written on lightc's ring, lc_async, as lightio accepts
+ * connections but makes none, and its loop's ring is its own. Each client
  * thread's ring keeps a send and a receive in flight for each of its
  * connections, so that 1,000 connections need neither a thread each nor a
  * poll of every socket for each round trip, and the thread reads the clock

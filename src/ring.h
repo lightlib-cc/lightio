@@ -1,0 +1,216 @@
+/*
+ * ring.h — lightio's io_uring ring, private to the library and its tests.
+ *
+ * The loop of src/lightio.c runs on a ring of its own, set up and driven
+ * here on lightc's raw system calls, with the values and structs of
+ * src/lightio_kernel.h. Nothing of it is public: lightio's headers do not
+ * name it, and a program sees only the loop.
+ *
+ * The ring is set up with:
+ *   - IORING_SETUP_SINGLE_ISSUER, so that one thread alone submits to it;
+ *   - IORING_SETUP_DEFER_TASKRUN, so that the kernel's work for its
+ *     requests, as a receive's once the bytes have come, and so their
+ *     completions, is run only in an enter of that thread with
+ *     IORING_ENTER_GETEVENTS, never in the middle of the loop's own code.
+ *     Every enter of the ring's has the flag. Such an enter submits first,
+ *     and then runs that work: a cancel it submits finds a request whose
+ *     bytes came since the last enter still waiting, which the idle limit
+ *     allows for (lio_idle_pass in src/lightio.c);
+ *   - IORING_SETUP_SUBMIT_ALL, so that an enter submits every SQE it is
+ *     offered, an SQE that fails giving its error in its completion;
+ *   - IORING_SETUP_CQSIZE, so that the completion queue is as large as the
+ *     loop needs it, and not twice the submission queue;
+ *   - IORING_SETUP_R_DISABLED, so that it is no thread's until
+ *     lio_ring_enable: the loop is made on one thread and run on another,
+ *     and the thread that runs it enables the ring, and so is its issuer.
+ * All five are in Linux 6.1. Neither SQPOLL nor IOPOLL is: the loop's own
+ * thread submits, in its enters.
+ *
+ * Bounds. What the kernel reports at set-up, the sizes of the queues, the
+ * features, and where each field of the queues is in their mapping, is
+ * checked to fall inside the mappings before any of it is used; a ring
+ * that fails the check is closed, and its set-up gives LC_ERR_OPNOTSUPP.
+ * The indexes the kernel writes as the ring runs are checked as they are
+ * read: the completions waiting never outnumber the completion queue's
+ * entries, and the submission queue's head moves only forward, and never
+ * past the tail the ring has published. A violation stops the program with
+ * lc_panic, as the ring's state could then be trusted no more.
+ *
+ * Room. The ring keeps count of what is in flight: each SQE staged, until
+ * its completion is reaped. It stages none past the completion queue's
+ * entries, so that every completion has room in the queue, and none waits
+ * in the kernel's overflow list.
+ *
+ * Enters. lio_ring_submit_and_wait is a pass's one entry into the kernel:
+ * it submits what is staged and waits for a completion, in one
+ * io_uring_enter, and makes none when completions are waiting already.
+ * lio_ring_submit makes room in a full submission queue.
+ *
+ * The seam. The ring calls the kernel through a lio_ring_kernel, a table
+ * of the few calls it makes, which a test can replace with its own: one
+ * that reports a bad layout at set-up, writes an index out of bounds, or
+ * counts the enters. lio_ring_linux is the kernel's own.
+ */
+
+#ifndef LIGHTIO_SRC_RING_H
+#define LIGHTIO_SRC_RING_H
+
+#include <lightc/result.h>
+#include <lightc/syscall.h>
+#include <lightc/types.h>
+#include <lightio/lightio.h>
+#include "lightio_kernel.h"
+
+/* The calls the ring makes of the kernel, each as the system call of its
+ * name gives its result: a value, or -errno. */
+typedef struct {
+    /* io_uring_setup(entries, params) */
+    lc_sysret (*setup)(uint32_t entries, lio_uring_params *params);
+    /* io_uring_enter(fd, to_submit, min_complete, flags), with no signal
+     * mask */
+    lc_sysret (*enter)(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags);
+    /* io_uring_register(fd, opcode, arg, nr_args) */
+    lc_sysret (*register_ring)(int32_t fd, uint32_t opcode, void *arg, uint32_t nr_args);
+    /* The mapping of length bytes of the ring fd at offset, shared,
+     * readable and writable, and MADV_DONTFORK, so that a child of fork
+     * gets none of it: its address, or the errno of mmap or of madvise,
+     * with nothing mapped. */
+    lc_result_ptr (*map)(int32_t fd, size_t length, uint64_t offset);
+    /* munmap(address, length), and close(fd) */
+    void (*unmap)(void *address, size_t length);
+    void (*close)(int32_t fd);
+} lio_ring_kernel;
+
+/* The kernel's own calls */
+extern const lio_ring_kernel lio_ring_linux;
+
+/* A ring. Only the thread that runs the loop reads or writes one, but for
+ * lio_ring_setup and lio_ring_close, which the loop makes where it is made
+ * and destroyed. */
+typedef struct {
+    const lio_ring_kernel *kernel;
+    int32_t  fd;             /* -1 while none is set up */
+    int32_t  pid;            /* the process that set it up, which alone has its mappings */
+    bool     enabled;        /* by lio_ring_enable: it has an issuer */
+    int32_t  issuer;         /* the thread that enabled it, as gettid gives it */
+
+    /* The submission queue: the kernel's head, which it writes; the tail,
+     * which the ring publishes; the array of SQE indexes, which maps each
+     * entry to the SQE of the same index; and the SQEs. staged is the
+     * ring's own tail, up to which it has written SQEs, published the one
+     * it last stored to the shared tail, and head the kernel's head as the
+     * ring last read it. */
+    const uint32_t *sq_head;
+    uint32_t      *sq_tail;
+    uint32_t      *sq_array;
+    lio_uring_sqe *sqes;
+    uint32_t       sq_entries, sq_mask;
+    uint32_t       staged, published, head;
+
+    /* The completion queue: the kernel's tail, which it writes, and the
+     * head, which the ring stores as it reaps; reaped is the ring's own
+     * head. */
+    uint32_t            *cq_head;
+    const uint32_t      *cq_tail;
+    const lio_uring_cqe *cqes;
+    uint32_t             cq_entries, cq_mask;
+    uint32_t             reaped;
+
+    /* SQEs staged whose completion has not been reaped */
+    uint32_t in_flight;
+
+    /* The two mappings: the queues, and the SQEs */
+    void  *queues;
+    size_t queues_size;
+    void  *sqe_map;
+    size_t sqe_map_size;
+
+    /* Every io_uring_enter the ring has made */
+    uint64_t enters;
+} lio_ring;
+
+/* The most the mapping of the queues may be beside its entries: the
+ * kernel's header of the queues, a few cache lines, before the completion
+ * queue's entries, and the alignment of the submission queue's array after
+ * them to a cache line. A layout that needs more is refused. */
+#define LIO_RING_HEADER_MAX  4096
+#define LIO_RING_ALIGN_MAX   256
+
+/* Set up a ring of sq_entries SQEs and cq_entries completions, each a
+ * power of two, the second no smaller than the first, on kernel, disabled.
+ * 0, or the errno: io_uring_setup's, such as LC_ERR_NOSYS, LC_ERR_PERM or
+ * LC_ERR_MFILE; mmap's or madvise's, with nothing left open or mapped; or
+ * LC_ERR_OPNOTSUPP for a kernel that lacks a flag or a feature the ring
+ * needs (io_uring_setup refuses a flag it does not know with EINVAL), or
+ * whose report at set-up fails the checks above, the ring then closed. */
+int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t sq_entries,
+                       uint32_t cq_entries);
+
+/* Enable the ring, set up disabled, from the thread that is to be its
+ * issuer: the only one whose enters it then takes. 0, or the errno of
+ * io_uring_register. The issuer's thread id is kept in ring->issuer: a
+ * thread of another id is not the issuer, while one of the same id may be
+ * a later thread that took the id of an issuer that has exited, which
+ * only lio_ring_probe tells. */
+int32_t lio_ring_enable(lio_ring *ring);
+
+/* An enter that submits nothing and waits for nothing, which the ring
+ * takes only from its issuer: 0 there, -LC_ERR_EXIST from another thread,
+ * as IORING_SETUP_DEFER_TASKRUN runs completions only on its issuer, or
+ * another -errno, such as -LC_ERR_BADF for a ring whose fd was closed. */
+lc_sysret lio_ring_probe(lio_ring *ring);
+
+/* Unmap the ring, in the process that set it up, and close its fd. A
+ * child of fork has none of its mappings, which are MADV_DONTFORK, and
+ * closes its copy of the fd only. A ring not set up is left as it is. */
+void lio_ring_close(lio_ring *ring);
+
+/* Stage an SQE: opcode on fd, with addr and len, the opcode's own flags,
+ * offset 0, and user_data, which its completion gives back. False, with
+ * nothing staged, when the submission queue is full, or when as many
+ * completions are due as the completion queue has entries. */
+bool lio_ring_stage(lio_ring *ring, uint8_t opcode, int32_t fd, uint64_t addr, uint32_t len,
+                    uint32_t op_flags, uint64_t user_data);
+
+/* Submit what is staged, without waiting, to make room in the submission
+ * queue: what io_uring_enter gives, the number submitted or -errno, or 0
+ * with no enter when nothing is staged. */
+lc_sysret lio_ring_submit(lio_ring *ring);
+
+/* A pass's entry into the kernel: submit what is staged and wait for one
+ * completion, in one io_uring_enter, or make none when completions are
+ * waiting already, which what is staged then waits for. A signal ends the
+ * wait. 0, or the -errno of the enter. When the kernel refuses to submit,
+ * with EAGAIN or EBUSY, it has not waited either, and the completions due
+ * are run only in an enter of the issuer that waits: one more enter, which
+ * submits nothing and waits for nothing, runs them, so that the reaping
+ * that frees what the kernel lacked can find them. */
+lc_sysret lio_ring_submit_and_wait(lio_ring *ring);
+
+/* The completions waiting in the completion queue. Stops the program with
+ * lc_panic when the kernel's tail says that more are waiting than the
+ * queue has entries. */
+uint32_t lio_ring_ready(lio_ring *ring);
+
+/* Copy up to max of the completions waiting into out, oldest first, and
+ * give their entries back to the kernel: their count. */
+uint32_t lio_ring_reap(lio_ring *ring, lio_uring_cqe *out, uint32_t max);
+
+/* lightio.c's, for its tests: a loop as lio_loop_create_ex makes one, on
+ * kernel, and the counts of its run's passes, of its ring's enters and of
+ * the most enters a pass made, since it was made. Read them once the run
+ * has returned. */
+[[nodiscard]] lc_result_ptr lio_loop_create_on(const lio_ring_kernel *kernel);
+
+typedef struct {
+    uint64_t passes;
+    uint64_t enters;
+    uint64_t most_enters_in_a_pass;
+} lio_loop_counts;
+
+lio_loop_counts lio_loop_counts_of(const lio_loop *loop);
+
+/* The loop's ring, for its tests */
+const lio_ring *lio_loop_ring(const lio_loop *loop);
+
+#endif /* LIGHTIO_SRC_RING_H */

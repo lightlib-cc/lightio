@@ -35,8 +35,8 @@
 # tests/test_lightio.c's death tests use too. Each program
 # that runs a loop needs io_uring and skips, saying why, where the kernel
 # has none.
-# lio-4's and xm-destroy-inflight-unmap's fault-rule tests are compiled only
-# in ./configure faultinject.
+# lio-4's, xm-destroy-inflight-unmap's and LIO-two-enters' fault-rule tests
+# are compiled only in ./configure faultinject.
 
 LIO-accept-at-full      gating
 LIO-coro-stack-align    gating
@@ -47,6 +47,7 @@ LIO-idle-slots          gating
 LIO-reentrant-run       gating
 LIO-shutdown-leak       gating
 LIO-sleep-silent        gating
+LIO-two-enters          gating
 LIO-write-partial       gating
 NET-no-cloexec          gating
 NET-uring-sigpipe       gating

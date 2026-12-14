@@ -10,8 +10,10 @@
  * the data that came for the connection later was written by the kernel
  * into whatever had been mapped at the stack's address since. Closing the
  * connection's socket first did not help, as the request holds the socket.
- * Now the loop's teardown cancels each request in flight and reaps it, and
- * only then closes the sockets and unmaps the stacks.
+ * Now nothing of the loop's is in flight as it is destroyed: each run, as
+ * it returns, cancels each request in flight and reaps it, on the run's
+ * thread, and the teardown does the same with any left, and only then
+ * closes the sockets and unmaps the stacks.
  *
  * Each test serves two connections on port 0: A's handler waits in
  * lio_read, into a buffer on its stack, and B's stops the loop. Once the
@@ -30,11 +32,11 @@
  * it is woken, so that it checks the teardown only.
  *
  * The faultinject build adds a test whose rule fails every io_uring_enter
- * of the destroy, so that the teardown can neither cancel nor reap: it
- * must give up at once, shut A's socket down, and leave A's stack mapped,
- * so that the page cannot be mapped there, and the data must not reach the
- * stack. The program needs io_uring, which qemu-user lacks, and skips
- * there.
+ * from the stop on, made by B's handler, so that neither the run's end nor
+ * the teardown can cancel or reap: the teardown must give up at once, shut
+ * A's socket down, and leave A's stack mapped, so that the page cannot be
+ * mapped there, and the data must not reach the stack. The program needs
+ * io_uring, which qemu-user lacks, and skips there.
  */
 
 #include "test.h"
@@ -62,6 +64,11 @@ static _Atomic(int32_t) connections;
 static _Atomic(uintptr_t) a_buffer;     /* where A's handler reads into */
 static _Atomic(int32_t) a_resumed;      /* its lio_read returned */
 
+#ifdef LC_FAULTINJECT
+static bool fail_from_the_stop;        /* B arms a rule that fails every enter */
+static lc_result stop_rule;
+#endif
+
 /* A waits in lio_read, into a buffer on its stack; B stops the loop. */
 static void handler(lio_stream *stream) {
     if (atomic_fetch_add(&connections, 1) == 0) {
@@ -71,6 +78,13 @@ static void handler(lio_stream *stream) {
         (void)lio_read(stream, buf, sizeof buf);
         atomic_store(&a_resumed, 1);
     } else {
+#ifdef LC_FAULTINJECT
+        if (fail_from_the_stop) {
+            lc_fault_rule every_enter = { .nr = SYS_io_uring_enter, .nth = 1, .count = 0,
+                                          .error = LC_ERR_BADF };
+            stop_rule = lc_fault_arm(&every_enter);
+        }
+#endif
         lio_loop_stop(loop);
     }
 }
@@ -287,26 +301,25 @@ static void test_failed_ring_keeps_the_stack(void) {
     uint16_t port = listening_loop();
     TEST_REQUIRE_NEQ(port, 0);
     runner_waits = true;   /* so the kernel would run A's receive, were it woken */
+    fail_from_the_stop = true;
     lc_thread runner;
     TEST_REQUIRE_OK(lc_thread_create(&runner, run_loop, NULL));
     int32_t b;
     int32_t a = connect_a_then_b(port, &b);
     bool ran = wait_for(&runner_ran);
     TEST_REQUIRE(ran && a >= 0 && b >= 0);
+    TEST_REQUIRE_OK(stop_rule);
     uintptr_t at = atomic_load(&a_buffer);
     TEST_REQUIRE_NEQ(at, 0);
+    uint64_t failed_at_the_end = lc_fault_hits(stop_rule.value);   /* the run's end's */
 
     int32_t holder = fork_holder();
     TEST_REQUIRE(holder > 0);
-    lc_fault_rule every_enter = { .nr = SYS_io_uring_enter, .nth = 1, .count = 0,
-                                  .error = LC_ERR_BADF };
-    lc_result rule = lc_fault_arm(&every_enter);
-    TEST_REQUIRE_OK(rule);
     int64_t start = lc_time_now_monotonic();
     lio_loop_destroy(loop);
     int64_t took_ns = lc_time_now_monotonic() - start;
-    uint64_t failed = lc_fault_hits(rule.value);
-    lc_fault_disarm(rule.value);
+    uint64_t failed = lc_fault_hits(stop_rule.value) - failed_at_the_end;   /* the teardown's */
+    lc_fault_disarm(stop_rule.value);
     int32_t error;
     uint8_t *page = map_where_a_was(&error);
     (void)lc_socket_send(a, DATA, DATA_LEN);   /* refused, or kept in the socket */
@@ -315,12 +328,15 @@ static void test_failed_ring_keeps_the_stack(void) {
     atomic_store(&runner_release, 1);
     lc_thread_join(&runner);
 
-    say("  the destroy took ");
+    say("  the run's end had ");
+    lc_print_unsigned(TEST_FD, failed_at_the_end);
+    say(" io_uring_enter failed; the destroy took ");
     lc_print_signed(TEST_FD, took_ns / 1000);
     say(" us, with ");
     lc_print_unsigned(TEST_FD, failed);
-    say(" io_uring_enter failed; A's stack is ");
+    say(" more; A's stack is ");
     say(page ? "unmapped\n" : "still mapped\n");
+    TEST_ASSERT(failed_at_the_end >= 1);
     TEST_ASSERT(failed >= 1);
     TEST_ASSERT(took_ns < 100000000);   /* it gave up at once, not at its bound */
     TEST_ASSERT_NULL(page);              /* kept, for the receive it could not see end */

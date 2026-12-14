@@ -19,8 +19,8 @@
  *           (stop_netns_why). Each try takes the next port, which it had
  *           to while a worker's accept, left in flight as its ring was
  *           destroyed, kept the closed listener's port until the kernel
- *           had cancelled it; the loop's teardown now cancels and reaps
- *           it first, and test_lightio checks that a port binds again at
+ *           had cancelled it; each run now cancels and reaps it as it
+ *           returns, and test_lightio checks that a port binds again at
  *           once.
  *
  * In both places the wake-up lio_loop_run_threaded used to make, a connect

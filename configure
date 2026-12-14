@@ -18,10 +18,10 @@
 #
 # Then, in the tree root:
 #   ninja                    — build the library, build/liblightio.a, its
-#                              suite, regress programs, examples and
+#                              suites, regress programs, examples and
 #                              benchmark
 #   ninja test               — check the ABI tag of <lightio/version.h>,
-#                              then run the suite, the regress programs of
+#                              then run the suites, the regress programs of
 #                              fixed defects and lightio_test, which checks
 #                              itself
 #   ninja regress            — run the regress programs of fixed defects
@@ -33,8 +33,9 @@
 #
 # The modes are lightc's. Each builds freestanding programs on lightc, as
 # lightc builds its own. lightio runs on io_uring: where the kernel gives
-# none, as under qemu-user, every test of the suite and of most regress
-# programs skips, and lightc's runner fails a program that skips them all.
+# none, as under qemu-user, every test of the loop's suite and of most
+# regress programs skips, and lightc's runner fails a program that skips
+# them all; the ring's suite still runs its tests on a kernel of its own.
 #
 # lightc is found in this order:
 #   1. LIGHTC=/path   in the environment
@@ -44,7 +45,7 @@
 # lightio, so that both agree on NDEBUG, on fault injection and on how the
 # programs link. A LIGHTC= or sibling tree is someone else's working copy:
 # lightio links its build/liblightc.a, and stops with a hint if there is
-# none. The programs here use that tree's helpers too: the suite and the
+# none. The programs here use that tree's helpers too: the suites and the
 # regress programs its tests/test.h, tests/uring_fault.h and its runner,
 # tests/run.sh; lightio_test its examples/checks.h.
 #
@@ -199,7 +200,7 @@ esac
 
 WARN="-Wall -Wextra -Wpedantic"
 
-# lightc's tests/test.h, which the suite and the regress programs include,
+# lightc's tests/test.h, which the suites and the regress programs include,
 # declares its comparisons' operands with __auto_type, a GNU extension that
 # clang's -Wpedantic warns about and GCC's does not. Those programs, and
 # only they, are told not to warn about it, where the compiler knows the
@@ -214,7 +215,7 @@ mkdir -p "$BUILDDIR"
 
 # --- Build mode ---
 
-# What every compile takes, the library's, the suite's, the regress
+# What every compile takes, the library's, the suites', the regress
 # programs' and the examples', as lightc's configure gives its own:
 #
 # - freestanding, as there is no C library under lightc;
@@ -467,7 +468,7 @@ rule link
 # skipped.
 rule run_tests
   command = sh ${LIGHTC}/tests/run.sh \$in
-  description = Running the suite, the regress programs and lightio_test
+  description = Running the suites, the regress programs and lightio_test
   pool = console
 
 # Each pending regress program through the runner, its output to a log
@@ -487,25 +488,29 @@ rule run_benchmarks
 # --- The library ---
 
 build \$builddir/lib/lightio.o: cc src/lightio.c
-build \$builddir/liblightio.a: ar \$builddir/lib/lightio.o
+build \$builddir/lib/ring.o: cc src/ring.c
+build \$builddir/liblightio.a: ar \$builddir/lib/lightio.o \$builddir/lib/ring.o
 ${LIGHTC_EDGES}
 # --- The ABI tag of <lightio/version.h> ---
 
 # tests/abi_tag.sh links tests/abi_tag.c as each program here links: with
 # this tree's headers and liblightio.a, which must link, and with a header
 # and with a library of another minor version, which must not, the error
-# naming the tag. ninja test runs it before the suite.
+# naming the tag. ninja test runs it before the suites.
 rule abi_tag
   command = sh tests/abi_tag.sh \$out "\$cc" "\$cflags" "\$ldflags" \$builddir/liblightio.a ${LIGHTC_LIB} "\$ar"
   description = CHECK the ABI tag of <lightio/version.h>
 
-build \$builddir/abi_tag.ok: abi_tag tests/abi_tag.sh | tests/abi_tag.c src/lightio.c ${LINK_DEPS}
+build \$builddir/abi_tag.ok: abi_tag tests/abi_tag.sh | tests/abi_tag.c src/lightio.c src/ring.c ${LINK_DEPS}
 
-# --- The suite, on lightc's tests/test.h ---
+# --- The suites, on lightc's tests/test.h: the loop's, and its ring's ---
 
 build \$builddir/test_lightio.o: cc tests/test_lightio.c
   cflags = \$cflags \$test_cflags
 build \$builddir/test_lightio: link \$builddir/test_lightio.o | ${LINK_DEPS}
+build \$builddir/test_ring.o: cc tests/test_ring.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_ring: link \$builddir/test_ring.o | ${LINK_DEPS}
 
 # --- The regress programs of tests/regress/manifest ---
 
@@ -529,12 +534,12 @@ build \$builddir/bench_echo: link \$builddir/bench_echo.o | ${LINK_DEPS}
 
 # --- What ninja and ninja test do ---
 
-build test: run_tests \$builddir/test_lightio${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
+build test: run_tests \$builddir/test_lightio \$builddir/test_ring${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
 ${REGRESS_EDGE}
 ${PENDING_EDGE}
 build bench: run_benchmarks \$builddir/bench_echo
 
-build all: phony \$builddir/liblightio.a \$builddir/test_lightio${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
+build all: phony \$builddir/liblightio.a \$builddir/test_lightio \$builddir/test_ring${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
 default all
 EOF
 

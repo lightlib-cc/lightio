@@ -22,6 +22,7 @@
 #include <stdatomic.h>
 #include "uring_fault.h"          /* in_child and the seccomp filter's parts */
 #include "regress/lio-misuse.h"   /* misuse_expect_panic, for completions that match nothing */
+#include "../src/ring.h"          /* the ring's seam, lio_loop_create_on, and the loop's counts */
 
 /* Set by main's probe; without io_uring each test skips. */
 static bool io_uring_available;
@@ -290,8 +291,8 @@ static void test_lightio_handler_stack_overflow_faults(void) {
 /* ===== lio_loop_create_ex =====
  *
  * It gives the errno that lio_loop_create drops. A child sets RLIMIT_NOFILE
- * to its lowest free fd, so a ring can get no fd: lc_async_ring_create
- * fails with EMFILE, and lio_loop_create_ex must give the same, where
+ * to its lowest free fd, so a ring can get no fd: io_uring_setup fails
+ * with EMFILE, and lio_loop_create_ex must give the same, where
  * lio_loop_create gives NULL.
  */
 
@@ -719,8 +720,8 @@ static void test_lightio_accepts_again_after_a_stop(void) {
 
 /* ===== A loop's port binds again at once =====
  *
- * The loop's teardown cancels the accept in flight on its listener, the
- * loop's own after lio_loop_run and each worker's in
+ * Each run, as it returns, cancels the accept in flight on its listener,
+ * the loop's own in lio_loop_run and each worker's in
  * lio_loop_run_threaded, and reaps it, before lio_loop_destroy closes the
  * listener: nothing holds the listener then, and a new one binds the port
  * at once. Before, an accept left in flight as its ring was destroyed held
@@ -1174,9 +1175,9 @@ static void test_lightio_key_is_not_the_programs(void) {
  * there. io_uring_setup fails with ENOSYS where the kernel lacks io_uring
  * or a filter takes it away, and with EPERM where kernel.io_uring_disabled
  * forbids it, which a filter stands in for here: lio_loop_create returns
- * NULL, and lio_loop_create_ex that errno, as lc_async_ring_create gives
- * it. The filter stays for the life of the process, so each runs in a
- * child; qemu-user runs no guest's filter, so there the test skips.
+ * NULL, and lio_loop_create_ex that errno, as io_uring_setup gives it.
+ * The filter stays for the life of the process, so each runs in a child;
+ * qemu-user runs no guest's filter, so there the test skips.
  */
 
 static int32_t refused_setup_error;
@@ -1988,6 +1989,88 @@ static void test_lightio_completions_that_match_nothing_stop_the_program(void) {
     expect_forged_panic(3ULL << 62, 0, "names no operation");
 }
 
+/* ===== The loop enters the kernel once a pass =====
+ *
+ * Each pass of the loop submits what its handlers asked for and waits for
+ * a completion in one io_uring_enter, and makes none when completions wait
+ * already. An echo of one connection then takes two enters a round trip:
+ * one that submits the read and waits for the client's bytes, and one that
+ * submits the echo's send, which completes as it is submitted, and so
+ * waits for nothing. The loop runs on Linux through a kernel table of the
+ * test's that counts the enters; the loop's own counts say that no pass
+ * made more than one.
+ */
+
+#define ONCE_ROUNDS 2000
+#define ONCE_BYTES  64
+
+static _Atomic(uint64_t) counted_enters;
+static lio_ring_kernel counting_kernel;
+
+static lc_sysret counting_enter(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
+    atomic_fetch_add(&counted_enters, 1);
+    return lio_ring_linux.enter(fd, to_submit, min_complete, flags);
+}
+
+/* One round trip of ONCE_BYTES on fd: whether they all came back */
+static bool once_round_trip(int32_t fd, const char *message) {
+    if (lc_is_err(lc_socket_send(fd, message, ONCE_BYTES))) return false;
+    char back[ONCE_BYTES];
+    size_t have = 0;
+    while (have < ONCE_BYTES) {
+        lc_result got = lc_socket_receive(fd, back + have, ONCE_BYTES - have);
+        if (lc_is_err(got) || got.value <= 0) return false;
+        have += (size_t)got.value;
+    }
+    return lc_string_equal(back, ONCE_BYTES, message, ONCE_BYTES);
+}
+
+static void test_lightio_enters_the_kernel_once_a_pass(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    counting_kernel = lio_ring_linux;
+    counting_kernel.enter = counting_enter;
+    lc_result_ptr made = lio_loop_create_on(&counting_kernel);
+    TEST_REQUIRE_PTR_OK(made);
+    lio_loop *loop = made.value;
+    int32_t listener = next_fd();
+    TEST_REQUIRE_OK(lio_tcp_serve(loop, 0, echo_handler));
+    lc_socket_address bound;
+    uint32_t bound_length = sizeof bound;
+    TEST_REQUIRE_EQ(lc_kernel_getsockname(listener, &bound, &bound_length), 0);
+    lc_thread server;
+    TEST_REQUIRE_OK(lc_thread_create(&server, server_thread, loop));
+    lc_result client = lc_socket_connect_to(127, 0, 0, 1, lc_network_to_host_16(bound.port));
+    TEST_REQUIRE_OK(client);
+    int32_t fd = (int32_t)client.value;
+
+    char message[ONCE_BYTES];
+    for (int32_t i = 0; i < ONCE_BYTES; i++) message[i] = (char)('a' + i % 26);
+    TEST_REQUIRE(once_round_trip(fd, message));   /* the accept's, and the handler's start */
+    uint64_t before = atomic_load(&counted_enters);
+    int32_t echoed = 0;
+    for (int32_t i = 0; i < ONCE_ROUNDS && once_round_trip(fd, message); i++) echoed++;
+    uint64_t enters = atomic_load(&counted_enters) - before;
+    lc_socket_close(fd);
+    stop_and_join(loop, &server);
+    lio_loop_counts counts = lio_loop_counts_of(loop);
+
+    lc_print_string(TEST_FD, "  enters a round trip: ", 23);
+    lc_print_unsigned(TEST_FD, enters / ONCE_ROUNDS);
+    lc_print_string(TEST_FD, ".", 1);
+    lc_print_unsigned(TEST_FD, enters * 100 / ONCE_ROUNDS % 100 / 10);
+    lc_print_unsigned(TEST_FD, enters * 100 / ONCE_ROUNDS % 10);
+    lc_print_string(TEST_FD, "; passes ", 9);
+    lc_print_unsigned(TEST_FD, counts.passes);
+    lc_print_string(TEST_FD, ", the most enters in one ", 25);
+    lc_print_unsigned(TEST_FD, counts.most_enters_in_a_pass);
+    lc_print_newline(TEST_FD);
+    TEST_ASSERT_EQ(echoed, ONCE_ROUNDS);
+    TEST_ASSERT(enters <= 2 * ONCE_ROUNDS + 2);
+    TEST_ASSERT_EQ(counts.most_enters_in_a_pass, 1u);
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
+    lio_loop_destroy(loop);
+}
+
 /* ===== <lightio/version.h>: the version and the feature macros =====
  *
  * lio_version() is the three version macros as one number. Each feature
@@ -2065,6 +2148,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_threaded_workers_take_the_idle_limit);
     TEST_RUN(test_lightio_a_late_cancel_does_not_touch_the_next_request);
     TEST_RUN(test_lightio_completions_that_match_nothing_stop_the_program);
+    TEST_RUN(test_lightio_enters_the_kernel_once_a_pass);
     TEST_RUN(test_lightio_version_and_feature_macros);
 
     return test_main();
