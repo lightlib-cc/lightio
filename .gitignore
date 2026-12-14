@@ -1,0 +1,8 @@
+# What ./configure and ninja make
+/build/
+/build.ninja
+/.ninja_log
+/.ninja_deps
+
+# The maintainer's plan, a local file
+/ROADMAP.md

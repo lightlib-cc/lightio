@@ -1,0 +1,60 @@
+# Regress programs: one per defect, named by the defect's id.
+#
+# tests/regress/<id>.c checks that one defect is gone. It is written as a
+# suite is, with lightc's tests/test.h and no wait without a bound, and
+# asserts the defect's symptom, so it fails while the defect is there and
+# passes once it is fixed. As with a suite, a program that skips every test
+# fails the run. Each id below is in one of two states:
+#
+#   gating   The defect is fixed. ninja test runs the program with the
+#            suites, and ninja regress runs it alone, through lightc's
+#            tests/run.sh, and each fails unless it passes. CI runs ninja
+#            test in every freestanding cell.
+#   pending  The defect is not fixed yet, so the program fails for now.
+#            ninja regress-pending runs it and prints the id with PASS or
+#            FAIL, and does not fail on the result. It must still build:
+#            ninja builds it with the rest.
+#
+# The change that fixes a pending defect marks its id gating. A change that
+# fixes a defect with no program here adds tests/regress/<id>.c, shows that
+# it fails without the fix, and lists the id as gating. The ids that came
+# from lightc keep the ids they had there.
+#
+# configure reads this file and writes the build edges, so run ./configure
+# again after editing it. A program that needs link flags of its own, such
+# as -Wl,--wrap=NAME to stand in for a library function, has them in
+# tests/regress/<id>.ldflags, which configure reads too; one that needs
+# compile flags of its own, such as -fstack-protector-all, has them in
+# tests/regress/<id>.cflags.
+# Format: one "id state" pair per line, "#" starts a comment. An id has only
+# letters, digits and dashes.
+#
+# lio-1 and lio-5 share tests/regress/lio-stop.h, and LIO-foreign-task,
+# LIO-reentrant-run, LIO-destroy-in-handler and LIO-current-slot, whose
+# tests are death tests, share tests/regress/lio-misuse.h, which
+# tests/test_lightio.c's death tests use too. Each program
+# that runs a loop needs io_uring and skips, saying why, where the kernel
+# has none.
+# lio-4's and xm-destroy-inflight-unmap's fault-rule tests are compiled only
+# in ./configure faultinject.
+
+LIO-accept-at-full      gating
+LIO-coro-stack-align    gating
+LIO-current-slot        gating
+LIO-destroy-in-handler  gating
+LIO-foreign-task        gating
+LIO-idle-slots          gating
+LIO-reentrant-run       gating
+LIO-shutdown-leak       gating
+LIO-sleep-silent        gating
+LIO-write-partial       gating
+NET-no-cloexec          gating
+NET-uring-sigpipe       gating
+lio-1                   gating
+lio-2                   gating
+lio-3                   gating
+lio-4                   gating
+lio-5                   gating
+v-lio-noserver-spin     gating
+xm-destroy-inflight-unmap gating
+xm-wait-swallows-errors gating

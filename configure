@@ -1,0 +1,544 @@
+#!/bin/sh
+# lightio — configure script
+# Generates build.ninja for the selected build mode.
+#
+# Usage:
+#   ./configure              — release (default)
+#   ./configure debug        — debug symbols, no optimization
+#   ./configure tiny         — minimal size
+#   ./configure ubsan        — undefined behavior traps, debug symbols
+#   ./configure faultinject  — lightc's system call fault injection, which
+#                              the regress programs' fault-rule tests need
+#   ./configure clean        — remove build artifacts, the submodule's too
+# A mode may be given --pie or --no-pie, before or after it, as lightc's
+# configure takes them: --pie links every program as a static PIE, and
+# --no-pie as a static executable at a fixed address. Without either, the
+# programs link as lightc's own do: static PIEs in every mode but tiny,
+# whose programs are static executables.
+#
+# Then, in the tree root:
+#   ninja                    — build the library, build/liblightio.a, its
+#                              suite, regress programs, examples and
+#                              benchmark
+#   ninja test               — check the ABI tag of <lightio/version.h>,
+#                              then run the suite, the regress programs of
+#                              fixed defects and lightio_test, which checks
+#                              itself
+#   ninja regress            — run the regress programs of fixed defects
+#   ninja regress-pending    — run those of defects not fixed yet, which
+#                              fail until they are, and list each
+#   ninja bench              — run the benchmark, bench/bench_echo.c: an
+#                              echo server on lightio and its client, on
+#                              two CPUs; see the program's comment
+#
+# The modes are lightc's. Each builds freestanding programs on lightc, as
+# lightc builds its own. lightio runs on io_uring: where the kernel gives
+# none, as under qemu-user, every test of the suite and of most regress
+# programs skips, and lightc's runner fails a program that skips them all.
+#
+# lightc is found in this order:
+#   1. LIGHTC=/path   in the environment
+#   2. lightc/        the pinned git submodule (git submodule update --init)
+#   3. ../lightc/     a sibling checkout
+# Only the submodule is configured and built from here, in the same mode as
+# lightio, so that both agree on NDEBUG, on fault injection and on how the
+# programs link. A LIGHTC= or sibling tree is someone else's working copy:
+# lightio links its build/liblightc.a, and stops with a hint if there is
+# none. The programs here use that tree's helpers too: the suite and the
+# regress programs its tests/test.h, tests/uring_fault.h and its runner,
+# tests/run.sh; lightio_test its examples/checks.h.
+#
+# Environment (an empty value counts as unset):
+#   CC      — the compiler (default gcc). It sets the target: the arch is the
+#             first field of `$CC -dumpmachine`, x86_64 or aarch64. A cross
+#             compiler builds everything; ninja test then can't run it.
+#   AR      — the archiver (default ar).
+#   CFLAGS  — added after configure's own C flags, so they can override them.
+#             CI passes -Werror. lightc's own sources don't get them.
+#   LDFLAGS — added after configure's own link flags.
+#   LIGHTC  — the lightc tree to build against.
+
+set -e
+
+CC=${CC:-gcc}
+AR=${AR:-ar}
+BUILDDIR="build"
+
+# CDPATH= keeps cd from looking up the path in the caller's CDPATH.
+CDPATH= cd -- "$(dirname -- "$0")"
+
+# The mode, and --pie or --no-pie, in any order.
+MODE=""
+PIE=""
+for arg in "$@"; do
+    case "$arg" in
+        --pie)    PIE=yes ;;
+        --no-pie) PIE=no ;;
+        *)
+            if [ -n "$MODE" ]; then
+                echo "Two modes: $MODE and $arg"
+                exit 1
+            fi
+            MODE=$arg
+            ;;
+    esac
+done
+MODE=${MODE:-release}
+
+if [ "$MODE" = clean ]; then
+    echo "Cleaning ${BUILDDIR}/"
+    rm -rf "$BUILDDIR"
+    # The submodule's build too, which configure makes there; never a
+    # LIGHTC= or sibling tree's, which are someone else's.
+    if [ -z "$LIGHTC" ] && [ -f lightc/configure ] && [ -f lightc/build.ninja ]; then
+        (cd lightc && ./configure clean > /dev/null && rm -f build.ninja .ninja_log .ninja_deps)
+        echo "Cleaning lightc/build/"
+    fi
+    exit 0
+fi
+
+case "$MODE" in
+    debug|release|tiny|ubsan|faultinject) ;;
+    *)
+        echo "Unknown mode: $MODE"
+        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|clean] [--pie|--no-pie]"
+        exit 1
+        ;;
+esac
+
+# --- lightio's version ---
+
+# include/lightio/version.h is the one place it is written, and it is read
+# as lightc's configure reads its own.
+VERSION=$(awk '$1 == "#define" && $2 ~ /^LIO_VERSION_(MAJOR|MINOR|PATCH)$/ { if (!($2 in v)) n++; v[$2] = $3 }
+               END { if (n == 3) print v["LIO_VERSION_MAJOR"] "." v["LIO_VERSION_MINOR"] "." v["LIO_VERSION_PATCH"] }' \
+          include/lightio/version.h)
+if [ -z "$VERSION" ]; then
+    echo "include/lightio/version.h does not define LIO_VERSION_MAJOR, _MINOR and _PATCH"
+    exit 1
+fi
+
+# --- lightc ---
+
+if [ -n "$LIGHTC" ]; then
+    LIGHTC_KIND=external
+    LIGHTC_HOW="LIGHTC="
+elif [ -f lightc/include/lightc/version.h ]; then
+    LIGHTC=lightc
+    LIGHTC_KIND=submodule
+    LIGHTC_HOW="the submodule"
+elif [ -f ../lightc/include/lightc/version.h ]; then
+    LIGHTC=../lightc
+    LIGHTC_KIND=external
+    LIGHTC_HOW="a sibling checkout"
+else
+    echo "lightc not found. Fetch the pinned submodule:"
+    echo "  git submodule update --init"
+    echo "or name a lightc tree: LIGHTC=/path/to/lightc ./configure"
+    exit 1
+fi
+LIGHTC=${LIGHTC%/}
+if [ ! -f "$LIGHTC/include/lightc/version.h" ]; then
+    echo "$LIGHTC is not a lightc tree: it has no include/lightc/version.h"
+    exit 1
+fi
+# ninja splits a path at spaces and takes $ and : as its own.
+case "$LIGHTC" in
+    *[!A-Za-z0-9/._+-]*)
+        echo "LIGHTC=$LIGHTC: only letters, digits and /._+- may be in the path"
+        exit 1
+        ;;
+esac
+
+# The version, from the one place lightc writes it, as lightc's configure
+# reads it.
+LIGHTC_VERSION=$(awk '$1 == "#define" && $2 ~ /^LC_VERSION_(MAJOR|MINOR|PATCH)$/ { if (!($2 in v)) n++; v[$2] = $3 }
+                      END { if (n == 3) print v["LC_VERSION_MAJOR"] "." v["LC_VERSION_MINOR"] "." v["LC_VERSION_PATCH"] }' \
+                 "$LIGHTC/include/lightc/version.h")
+if [ -z "$LIGHTC_VERSION" ]; then
+    echo "$LIGHTC/include/lightc/version.h does not define LC_VERSION_MAJOR, _MINOR and _PATCH"
+    exit 1
+fi
+
+# lightio builds on lightc's public headers alone, and those give the
+# coroutine context it runs its connections on, lc_coroutine_stack_map,
+# lc_coroutine_context_init and lc_coroutine_switch, from lightc 0.2.2:
+# <lightc/version.h> then defines LC_HAS_COROUTINE_CONTEXT. That is asked
+# of the header, not of the version, as a tree between 0.2.1 and 0.2.2
+# says 0.2.1 until 0.2.2's release commit and may have them or not. The
+# submodule pins lightc v0.2.2.
+if ! grep -q '^#define LC_HAS_COROUTINE_CONTEXT ' "$LIGHTC/include/lightc/version.h"; then
+    echo "$LIGHTC is lightc $LIGHTC_VERSION, without LC_HAS_COROUTINE_CONTEXT;"
+    echo "lightio needs its public coroutine context, of lightc 0.2.2 or newer"
+    exit 1
+fi
+
+# --- C23 (GCC 14 and newer say -std=c23, older ones -std=c2x) ---
+
+if $CC -std=c23 -x c -E /dev/null >/dev/null 2>&1; then
+    CSTD="-std=c23"
+else
+    CSTD="-std=c2x"
+fi
+
+# --- Target arch: the first field of CC's target triple ---
+
+if ! TARGET=$($CC -dumpmachine 2>/dev/null) || [ -z "$TARGET" ]; then
+    echo "'$CC -dumpmachine' failed: set CC to a GCC or clang for x86_64 or aarch64"
+    exit 1
+fi
+ARCH=${TARGET%%-*}
+case "$ARCH" in
+    x86_64)  ARCH_FLAGS="" ;;
+    aarch64) ARCH_FLAGS="-mno-outline-atomics" ;;
+    *)
+        echo "Unsupported architecture: $ARCH ($CC targets $TARGET)"
+        exit 1
+        ;;
+esac
+
+WARN="-Wall -Wextra -Wpedantic"
+
+# lightc's tests/test.h, which the suite and the regress programs include,
+# declares its comparisons' operands with __auto_type, a GNU extension that
+# clang's -Wpedantic warns about and GCC's does not. Those programs, and
+# only they, are told not to warn about it, where the compiler knows the
+# warning; lightio's own sources get every warning. The probe asks for the
+# warning itself, as GCC takes any -Wno- option it does not know in silence.
+TEST_WARN=""
+if printf 'int x;\n' | $CC -Werror -Wgnu-auto-type -c -x c - -o /dev/null >/dev/null 2>&1; then
+    TEST_WARN=" -Wno-gnu-auto-type"
+fi
+
+mkdir -p "$BUILDDIR"
+
+# --- Build mode ---
+
+# What every compile takes, the library's, the suite's, the regress
+# programs' and the examples', as lightc's configure gives its own:
+#
+# - freestanding, as there is no C library under lightc;
+# - the stack protector, -strong, named as a compiler such as clang
+#   doesn't default to it: lightc seeds the canary before main and defines
+#   __stack_chk_fail;
+# - stack clash probes: a frame larger than a page is touched a page at a
+#   time as it is made, so that no stack pointer steps over a guard page.
+#   Each connection's handler runs on a coroutine stack of lightc's, with
+#   one guard page below it, so on aarch64, where GCC assumes a guard of
+#   64 KiB, GCC is told to probe every 4 KiB, as lightc tells it; clang
+#   probes every 4 KiB there already and warns that the --param is unused,
+#   so it gets it only when the compiler takes it without a warning;
+# - lightc's math flags, which keep the bits the same on both arches;
+# - each function and variable in a section of its own, so a program keeps
+#   only what it calls (--gc-sections);
+# - position-independent code, so that liblightio.a links into a static
+#   PIE and into a static executable alike, as liblightc.a does.
+COMMON_FLAGS="-ffreestanding -fstack-protector-strong -fstack-clash-protection"
+if [ "$ARCH" = aarch64 ] &&
+   printf 'int x;\n' | $CC -Werror -fstack-clash-protection --param stack-clash-protection-guard-size=12 -c -x c - -o /dev/null >/dev/null 2>&1; then
+    COMMON_FLAGS="$COMMON_FLAGS --param stack-clash-protection-guard-size=12"
+fi
+COMMON_FLAGS="$COMMON_FLAGS -fno-math-errno -ffp-contract=off -ffunction-sections -fdata-sections -fPIE${ARCH_FLAGS:+ ${ARCH_FLAGS}}"
+
+case "$MODE" in
+    debug)
+        MODE_CFLAGS="$CSTD -O0 -g3 $WARN"
+        LDSCRIPT="lightc.ld"
+        DESC="debug (no optimization, full debug symbols)"
+        ;;
+    release)
+        MODE_CFLAGS="$CSTD -O2 -DNDEBUG $WARN"
+        LDSCRIPT="lightc.ld"
+        DESC="release (optimized)"
+        ;;
+    tiny)
+        MODE_CFLAGS="$CSTD -Os -DNDEBUG $WARN -fno-asynchronous-unwind-tables"
+        LDSCRIPT="lightc-tiny.ld"
+        DESC="tiny (minimal size)"
+        ;;
+    # As lightc's ubsan: every failed check is a trap instruction, since a
+    # freestanding program has no sanitizer runtime.
+    ubsan)
+        MODE_CFLAGS="$CSTD -O1 -g $WARN -fsanitize=undefined -fsanitize-trap=all"
+        LDSCRIPT="lightc.ld"
+        DESC="ubsan (undefined behavior traps, debug symbols)"
+        ;;
+    # As lightc's faultinject: LC_FAULTINJECT gives <lightc/fault.h>'s rules,
+    # which the submodule's library then checks before each system call.
+    # The regress programs' fault-rule tests are compiled only here.
+    faultinject)
+        MODE_CFLAGS="$CSTD -O1 -g $WARN -DLC_FAULTINJECT"
+        LDSCRIPT="lightc.ld"
+        DESC="faultinject (lightc's system call fault injection, debug symbols)"
+        ;;
+esac
+
+# --- Static PIE or not ---
+
+# As lightc 0.2.2 links its own programs, and as lightc.pc's libs_pie and
+# libs_nopie link a program on it: a static PIE, linked with the mode's
+# script's -pie twin, enters at _start_pie, which relocates the program
+# and goes on as _start; a static executable links at a fixed address.
+if [ -z "$PIE" ]; then
+    case "$MODE" in
+        tiny) PIE=no ;;
+        *)    PIE=yes ;;
+    esac
+fi
+LINK_COMMON="-nostdlib -nostartfiles -nodefaultlibs -Wl,--build-id=sha1 -Wl,--gc-sections"
+if [ "$PIE" = yes ]; then
+    LDSCRIPT="${LDSCRIPT%.ld}-pie.ld"
+    MODE_LDFLAGS="-static-pie -Wl,-e,_start_pie $LINK_COMMON -T $LIGHTC/$LDSCRIPT"
+    DESC="$DESC, static PIE"
+    PIE_FLAG="--pie"
+else
+    MODE_LDFLAGS="-static -no-pie $LINK_COMMON -T $LIGHTC/$LDSCRIPT"
+    PIE_FLAG="--no-pie"
+fi
+if [ ! -f "$LIGHTC/$LDSCRIPT" ]; then
+    echo "$LIGHTC has no $LDSCRIPT, which this mode links with"
+    exit 1
+fi
+LIGHTC_LIB="$LIGHTC/build/liblightc.a"
+# What each program's link waits for: the two libraries and the linker
+# script. ninja takes a variable in a list of paths as one path, so they
+# are written out here.
+LINK_DEPS="\$builddir/liblightio.a $LIGHTC_LIB \$ldscript"
+
+# --- lightc's library ---
+
+# The submodule is configured here, in this mode and the same --pie or
+# --no-pie, with this compiler, and ninja builds its library as a step of
+# lightio's build. lightc gets none of lightio's CFLAGS and LDFLAGS.
+LIGHTC_EDGES=""
+if [ "$LIGHTC_KIND" = submodule ]; then
+    if ! (cd "$LIGHTC" && CFLAGS= LDFLAGS= CC="$CC" ./configure "$MODE" "$PIE_FLAG" > ../"$BUILDDIR"/lightc-configure.log 2>&1); then
+        echo "lightc's configure failed; its output is in $BUILDDIR/lightc-configure.log"
+        exit 1
+    fi
+    LIGHTC_EDGES="
+# lightc's ninja decides whether its library is current; restat keeps what
+# links it from relinking when it is.
+rule lightc
+  command = ninja -C $LIGHTC build/liblightc.a > \$builddir/lightc-build.log 2>&1 || { cat \$builddir/lightc-build.log; exit 1; }
+  description = NINJA $LIGHTC build/liblightc.a
+  restat = 1
+
+build $LIGHTC_LIB: lightc | always
+build always: phony
+"
+elif [ ! -f "$LIGHTC_LIB" ]; then
+    echo "$LIGHTC_LIB does not exist."
+    echo "  $LIGHTC is not lightio's own submodule, so lightio won't configure or build it."
+    echo "  Build it yourself:   (cd $LIGHTC && ./configure $MODE $PIE_FLAG && ninja build/liblightc.a)"
+    echo "  or use the pinned copy:   git submodule update --init"
+    exit 1
+fi
+
+# --- The regress programs: the "id state" lines of tests/regress/manifest ---
+
+# Each id gets build edges for tests/regress/<id>.c, as lightc's configure
+# writes them: the gating ones go to ninja regress and ninja test, the
+# pending ones to ninja regress-pending. An id has only letters, digits and
+# dashes, so it needs no escaping in build.ninja. "#" starts a comment.
+# tests/regress/<id>.cflags and <id>.ldflags, when there are, hold compile
+# and link flags of that program's own; only letters, digits, spaces and
+# _=,.- may be in them, which ninja and the shell take as they are.
+REGRESS_MANIFEST="tests/regress/manifest"
+REGRESS_BUILDS=""
+REGRESS_GATING=""
+REGRESS_PENDING=""
+regress_ids=" "
+regress_line=0
+regress_flags() {
+    flags=""
+    if [ -f "$1" ]; then
+        flags=$(cat "$1")
+        case $flags in
+            *[!A-Za-z0-9_=,.\ -]*)
+                echo "$1: only letters, digits, spaces and _=,.- may be in it"
+                exit 1 ;;
+        esac
+    fi
+}
+if [ -f "$REGRESS_MANIFEST" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        regress_line=$((regress_line + 1))
+        where="$REGRESS_MANIFEST:$regress_line"
+        line=${line%%#*}
+        read -r id state extra << LINE
+$line
+LINE
+        [ -n "$id" ] || continue
+        case "$id" in
+            *[!A-Za-z0-9-]*)
+                echo "$where: '$id' is not an id: use only letters, digits and dashes"
+                exit 1
+                ;;
+        esac
+        case "$regress_ids" in
+            *" $id "*) echo "$where: $id is listed twice"; exit 1 ;;
+        esac
+        case "$state" in
+            gating)  REGRESS_GATING="$REGRESS_GATING \$builddir/regress/$id" ;;
+            pending) REGRESS_PENDING="$REGRESS_PENDING \$builddir/regress/$id" ;;
+            *)       echo "$where: $id must be gating or pending, not '$state'"; exit 1 ;;
+        esac
+        if [ -n "$extra" ]; then
+            echo "$where: '$extra' after the state of $id"
+            exit 1
+        fi
+        if [ ! -f "tests/regress/$id.c" ]; then
+            echo "$where: there is no tests/regress/$id.c"
+            exit 1
+        fi
+        regress_flags "tests/regress/$id.cflags"
+        compile_flags=$flags
+        regress_flags "tests/regress/$id.ldflags"
+        link_flags=$flags
+        regress_ids="$regress_ids$id "
+        REGRESS_BUILDS="${REGRESS_BUILDS}build \$builddir/regress/$id.o: cc tests/regress/$id.c
+  cflags = \$cflags \$test_cflags${compile_flags:+ $compile_flags}
+build \$builddir/regress/$id: link \$builddir/regress/$id.o | $LINK_DEPS
+${link_flags:+  ldflags = \$ldflags $link_flags
+}"
+    done < "$REGRESS_MANIFEST"
+fi
+
+# --- Regress edges ---
+
+# lightc's tests/run.sh needs at least one program, so with no gating id
+# ninja regress does nothing, and with no pending one neither does ninja
+# regress-pending.
+if [ -n "$REGRESS_GATING" ]; then
+    REGRESS_EDGE="build regress: run_tests${REGRESS_GATING} | $LIGHTC/tests/run.sh
+  description = Running the regress programs"
+else
+    REGRESS_EDGE="build regress: phony"
+fi
+if [ -n "$REGRESS_PENDING" ]; then
+    PENDING_EDGE="build regress-pending: run_regress_pending${REGRESS_PENDING} | $LIGHTC/tests/run.sh"
+else
+    PENDING_EDGE="build regress-pending: phony"
+fi
+
+# --- Generate build.ninja ---
+
+cat > build.ninja << EOF
+# lightio ${VERSION} — generated by ./configure ${MODE} ${PIE_FLAG}. Do not edit.
+# Mode: ${DESC}
+# Arch: ${ARCH}
+# lightc: ${LIGHTC}, ${LIGHTC_VERSION} (${LIGHTC_HOW})
+
+builddir = ${BUILDDIR}
+cc = ${CC}
+ar = ${AR}
+ldscript = ${LIGHTC}/${LDSCRIPT}
+# lightio's include/ comes before lightc's: lightc 0.2.x still has its own
+# copy of <lightio/lightio.h>, which 0.3.0 removes.
+cflags = ${MODE_CFLAGS} ${COMMON_FLAGS} -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+ldflags = ${MODE_LDFLAGS}${LDFLAGS:+ ${LDFLAGS}}
+# What every program here links: lightio, then lightc. lightc 0.2.x's
+# liblightc.a still holds its own lightio.o, which 0.3.0 removes; with
+# liblightio.a first, the linker takes each lio_ function from it, and
+# needs nothing of lightc's copy.
+libs = \$builddir/liblightio.a ${LIGHTC_LIB}
+# Where lightc's helpers are: tests/test.h and tests/uring_fault.h,
+# examples/checks.h.
+test_cflags = -I${LIGHTC}/tests${TEST_WARN}
+example_cflags = -I${LIGHTC}/examples
+
+rule cc
+  command = \$cc \$cflags -MD -MF \$out.d -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
+  description = CC \$out
+
+rule ar
+  command = rm -f \$out && \$ar rcs \$out \$in
+  description = AR \$out
+
+rule link
+  command = \$cc \$in \$libs \$ldflags -o \$out
+  description = LINK \$out
+
+# lightc's runner: each program in turn, under a time limit, then a
+# summary. It fails when a program fails, or passes with every test
+# skipped.
+rule run_tests
+  command = sh ${LIGHTC}/tests/run.sh \$in
+  description = Running the suite, the regress programs and lightio_test
+  pool = console
+
+# Each pending regress program through the runner, its output to a log
+# beside it, then its id with PASS or FAIL; a FAIL fails nothing, as the
+# defect is not fixed yet.
+rule run_regress_pending
+  command = for t in \$in; do if sh ${LIGHTC}/tests/run.sh \$\$t > \$\$t.log 2>&1; then echo "PASS \$\${t##*/}"; else echo "FAIL \$\${t##*/} (\$\$t.log)"; fi; done
+  description = Running the pending regress programs
+  pool = console
+
+# Each benchmark in turn; one that fails stops the rest.
+rule run_benchmarks
+  command = for t in \$in; do \$\$t || exit 1; done
+  description = Running the benchmark
+  pool = console
+
+# --- The library ---
+
+build \$builddir/lib/lightio.o: cc src/lightio.c
+build \$builddir/liblightio.a: ar \$builddir/lib/lightio.o
+${LIGHTC_EDGES}
+# --- The ABI tag of <lightio/version.h> ---
+
+# tests/abi_tag.sh links tests/abi_tag.c as each program here links: with
+# this tree's headers and liblightio.a, which must link, and with a header
+# and with a library of another minor version, which must not, the error
+# naming the tag. ninja test runs it before the suite.
+rule abi_tag
+  command = sh tests/abi_tag.sh \$out "\$cc" "\$cflags" "\$ldflags" \$builddir/liblightio.a ${LIGHTC_LIB} "\$ar"
+  description = CHECK the ABI tag of <lightio/version.h>
+
+build \$builddir/abi_tag.ok: abi_tag tests/abi_tag.sh | tests/abi_tag.c src/lightio.c ${LINK_DEPS}
+
+# --- The suite, on lightc's tests/test.h ---
+
+build \$builddir/test_lightio.o: cc tests/test_lightio.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_lightio: link \$builddir/test_lightio.o | ${LINK_DEPS}
+
+# --- The regress programs of tests/regress/manifest ---
+
+${REGRESS_BUILDS}
+# --- The examples: lightio_test checks its own results; lightio_echo and
+# lightio_http are servers, built and not run ---
+
+build \$builddir/lightio_test.o: cc examples/lightio_test.c
+  cflags = \$cflags \$example_cflags
+build \$builddir/lightio_test: link \$builddir/lightio_test.o | ${LINK_DEPS}
+build \$builddir/lightio_echo.o: cc examples/lightio_echo.c
+build \$builddir/lightio_echo: link \$builddir/lightio_echo.o | ${LINK_DEPS}
+build \$builddir/lightio_http.o: cc examples/lightio_http.c
+build \$builddir/lightio_http: link \$builddir/lightio_http.o | ${LINK_DEPS}
+
+# --- The benchmark, which says in its lines what mode it was built in ---
+
+build \$builddir/bench_echo.o: cc bench/bench_echo.c
+  cflags = \$cflags -DLIO_BENCH_MODE=\\"${MODE}\\"
+build \$builddir/bench_echo: link \$builddir/bench_echo.o | ${LINK_DEPS}
+
+# --- What ninja and ninja test do ---
+
+build test: run_tests \$builddir/test_lightio${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
+${REGRESS_EDGE}
+${PENDING_EDGE}
+build bench: run_benchmarks \$builddir/bench_echo
+
+build all: phony \$builddir/liblightio.a \$builddir/test_lightio${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
+default all
+EOF
+
+echo "Configured: lightio $VERSION, $DESC"
+echo "  CC      $CC ($ARCH)"
+echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
+echo "Run ninja to build, ninja test to test."
