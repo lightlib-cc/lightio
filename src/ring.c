@@ -1,7 +1,8 @@
 /*
- * ring.c — lightio's io_uring ring: its set-up, its checks of what the
- * kernel reports and writes, and its one enter a pass. src/ring.h says
- * what each call does, and why the ring is set up as it is.
+ * ring.c — lightio's io_uring ring: its set-up and restrictions, its
+ * checks of what the kernel reports and writes, and its one enter a pass.
+ * src/ring.h says what each call does, and why the ring is set up as it
+ * is.
  */
 
 #include "ring.h"
@@ -162,8 +163,32 @@ static void lio_ring_reset(lio_ring *ring, const lio_ring_kernel *kernel) {
     ring->fd = -1;
 }
 
+/* Restrict the ring of fd, not yet enabled, to the opcodes of `ops`: one
+ * restriction for each, and one that allows no SQE flag, which the kernel
+ * would allow none of without it too, written out so that the call says
+ * all that the ring may do. None allows an io_uring_register call, so
+ * once the ring is enabled the kernel takes none. 0, or the errno. */
+static int32_t lio_ring_restrict(const lio_ring_kernel *kernel, int32_t fd, uint64_t ops) {
+    lio_uring_restriction allowed[65];
+    uint32_t count = 0;
+    lc_bytes_fill(allowed, 0, sizeof allowed);
+    for (uint32_t op = 0; op < 64; op++) {
+        if (!(ops & LIO_RING_OP(op))) continue;
+        allowed[count].opcode = LIO_IORING_RESTRICTION_SQE_OP;
+        allowed[count].value = (uint8_t)op;
+        count++;
+    }
+    allowed[count].opcode = LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED;
+    allowed[count].value = 0;
+    count++;
+    lc_sysret got = kernel->register_ring(fd, LIO_IORING_REGISTER_RESTRICTIONS, allowed, count);
+    /* EINVAL is restrictions, or an opcode, the kernel does not know */
+    if (got == -LC_ERR_INVAL) return LC_ERR_OPNOTSUPP;
+    return got < 0 ? (int32_t)-got : 0;
+}
+
 int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t sq_entries,
-                       uint32_t cq_entries) {
+                       uint32_t cq_entries, uint64_t ops) {
     lio_ring_reset(ring, kernel);
     lio_uring_params params;
     lc_bytes_fill(&params, 0, sizeof params);
@@ -178,6 +203,12 @@ int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t s
     if (!lio_layout_fits(&params, sq_entries, cq_entries, &queues_size)) {
         kernel->close((int32_t)fd);
         return LC_ERR_OPNOTSUPP;
+    }
+    /* The restrictions before anything is mapped: no ring without them */
+    int32_t restricted = lio_ring_restrict(kernel, (int32_t)fd, ops);
+    if (restricted != 0) {
+        kernel->close((int32_t)fd);
+        return restricted;
     }
     size_t sqe_map_size = (size_t)sq_entries * sizeof(lio_uring_sqe);
     lc_result_ptr queues = kernel->map((int32_t)fd, queues_size, LIO_IORING_OFF_SQ_RING);

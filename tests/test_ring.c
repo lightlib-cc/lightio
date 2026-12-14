@@ -46,6 +46,7 @@
 #define SQ       512
 #define CQ       4096
 #define FAKE_FD  999              /* the fd the test's kernel gives: none of the process's */
+#define RESTRICTIONS_MAX 80       /* more than a ring of 64 opcodes registers */
 
 /* ===== A kernel of the test's own ===== */
 
@@ -79,6 +80,7 @@ static struct {
     uint32_t         runs;           /* how much of that an enter runs */
 
     /* What it saw */
+    int32_t  setups;
     uint32_t setup_entries, setup_flags, setup_cq_entries;
     int32_t  maps, unmaps, closes, closed_fd;
     void    *mapped[2];
@@ -89,7 +91,15 @@ static struct {
     int32_t  enters;
     uint32_t enter_args[8][3];       /* to_submit, min_complete, flags, of the first eight */
     int32_t  registers;
-    uint32_t register_opcode;
+    uint32_t register_opcodes[8];    /* of the first eight */
+    uint8_t  sqe_flags_taken;        /* of every SQE it took, with consume */
+
+    /* The restrictions registered last, what registering them gives, and
+     * how many mappings had been made by then */
+    lio_uring_restriction restrictions[RESTRICTIONS_MAX];
+    uint32_t              restriction_count;
+    lc_sysret             restrict_result;
+    int32_t               maps_at_restrict;
 } fake;
 
 /* Where Linux 6.12 on x86_64 puts each field of the queues of a ring of
@@ -136,6 +146,7 @@ static uint32_t *fake_field(uint32_t offset) {
 }
 
 static lc_sysret fake_setup(uint32_t entries, lio_uring_params *params) {
+    fake.setups++;
     fake.setup_entries = entries;
     fake.setup_flags = params->flags;
     fake.setup_cq_entries = params->cq_entries;
@@ -238,6 +249,10 @@ static lc_sysret fake_enter(int32_t fd, uint32_t to_submit, uint32_t min_complet
     fake.enters++;
     if (fake.consume) {
         uint32_t *head = fake_field(fake.report.sq_off.head);
+        const uint32_t *array = fake_field(fake.report.sq_off.array);
+        for (uint32_t i = 0; i < to_submit; i++) {
+            fake.sqe_flags_taken |= fake_sqes[array[(*head + i) & (SQ - 1)] & (SQ - 1)].flags;
+        }
         __atomic_store_n(head, *head + to_submit, __ATOMIC_RELEASE);
     }
     if (fake.enter_result != -1 && fake.enter_result != -LC_ERR_INTR) return fake.enter_result;
@@ -247,11 +262,37 @@ static lc_sysret fake_enter(int32_t fd, uint32_t to_submit, uint32_t min_complet
 
 static lc_sysret fake_register(int32_t fd, uint32_t opcode, void *arg, uint32_t nr_args) {
     (void)fd;
-    (void)arg;
-    (void)nr_args;
+    if (fake.registers < 8) fake.register_opcodes[fake.registers] = opcode;
     fake.registers++;
-    fake.register_opcode = opcode;
-    return 0;
+    if (opcode != LIO_IORING_REGISTER_RESTRICTIONS) return 0;
+    uint32_t count = nr_args < RESTRICTIONS_MAX ? nr_args : RESTRICTIONS_MAX;
+    lc_bytes_copy(fake.restrictions, arg, count * sizeof(lio_uring_restriction));
+    fake.restriction_count = nr_args;
+    fake.maps_at_restrict = fake.maps;
+    return fake.restrict_result;
+}
+
+/* What the restrictions registered last allow: the opcodes, in *ops, and
+ * the SQE flags, in *flags. False if they are anything else, as a
+ * restriction that allows an io_uring_register call, one of an opcode past
+ * 63, or flags allowed twice. */
+static bool fake_restrictions(uint64_t *ops, uint32_t *flags) {
+    *ops = 0;
+    *flags = 0;
+    int32_t flag_entries = 0;
+    for (uint32_t i = 0; i < fake.restriction_count && i < RESTRICTIONS_MAX; i++) {
+        const lio_uring_restriction *r = &fake.restrictions[i];
+        if (r->resv != 0 || r->resv2[0] != 0 || r->resv2[1] != 0 || r->resv2[2] != 0) return false;
+        if (r->opcode == LIO_IORING_RESTRICTION_SQE_OP && r->value < 64) {
+            *ops |= LIO_RING_OP(r->value);
+        } else if (r->opcode == LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED) {
+            *flags = r->value;
+            flag_entries++;
+        } else {
+            return false;
+        }
+    }
+    return fake.restriction_count > 0 && fake.restriction_count <= RESTRICTIONS_MAX && flag_entries == 1;
 }
 
 static const lio_ring_kernel fake_kernel = {
@@ -276,7 +317,7 @@ static void fake_post(uint32_t count, uint64_t tag) {
 
 /* A ring on the test's kernel, set up as Linux would */
 static void fake_ring(lio_ring *ring) {
-    TEST_REQUIRE_EQ(lio_ring_setup(ring, &fake_kernel, SQ, CQ), 0);
+    TEST_REQUIRE_EQ(lio_ring_setup(ring, &fake_kernel, SQ, CQ, lio_loop_ops), 0);
 }
 
 /* ===== Set-up on a report that fits ===== */
@@ -304,11 +345,23 @@ static void test_ring_is_set_up_as_reported(void) {
         if (array[i] != i) not_identity++;
     TEST_ASSERT_EQ(not_identity, 0);   /* each entry names the SQE of its index */
 
+    /* Restricted, before anything was mapped, to the loop's opcodes, with
+     * no SQE flag and no io_uring_register call */
+    TEST_ASSERT_EQ(fake.registers, 1);
+    TEST_ASSERT_EQ(fake.register_opcodes[0], (uint32_t)LIO_IORING_REGISTER_RESTRICTIONS);
+    TEST_ASSERT_EQ(fake.maps_at_restrict, 0);
+    uint64_t ops = 0;
+    uint32_t sqe_flags = 1;
+    TEST_ASSERT(fake_restrictions(&ops, &sqe_flags));
+    TEST_ASSERT_EQ(ops, lio_loop_ops);
+    TEST_ASSERT_EQ(sqe_flags, 0u);
+    TEST_ASSERT_EQ(fake.restriction_count, (uint32_t)__builtin_popcountll(lio_loop_ops) + 1);
+
     TEST_ASSERT_EQ(lio_ring_enable(&ring), 0);
     TEST_ASSERT(ring.enabled);
     TEST_ASSERT_EQ(ring.issuer, lc_kernel_get_thread_id());
-    TEST_ASSERT_EQ(fake.registers, 1);
-    TEST_ASSERT_EQ(fake.register_opcode, (uint32_t)LIO_IORING_REGISTER_ENABLE_RINGS);
+    TEST_ASSERT_EQ(fake.registers, 2);
+    TEST_ASSERT_EQ(fake.register_opcodes[1], (uint32_t)LIO_IORING_REGISTER_ENABLE_RINGS);
 
     lio_ring_close(&ring);
     TEST_ASSERT_EQ(fake.closes, 1);
@@ -404,7 +457,7 @@ static void test_ring_refuses_each_report_that_does_not_fit(void) {
         if (c->change) c->change(&fake.report);
         fake.wrong = c->wrong;
         lio_ring ring;
-        int32_t got = lio_ring_setup(&ring, &fake_kernel, SQ, CQ);
+        int32_t got = lio_ring_setup(&ring, &fake_kernel, SQ, CQ, lio_loop_ops);
         bool mapped_before_the_check = c->change != NULL && fake.maps != 0;
         bool refused = got == LC_ERR_OPNOTSUPP && fake.closes == 1 && fake.closed_fd == FAKE_FD &&
                        fake.unmaps == fake.maps && !mapped_before_the_check && ring.fd == -1;
@@ -433,14 +486,14 @@ static void test_ring_set_up_errors(void) {
     lio_ring ring;
     fake_reset();
     fake.setup_result = -LC_ERR_INVAL;   /* a flag before its kernel */
-    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), LC_ERR_OPNOTSUPP);
+    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ, lio_loop_ops), LC_ERR_OPNOTSUPP);
     TEST_ASSERT_EQ(fake.maps, 0);
     TEST_ASSERT_EQ(fake.closes, 0);
     const int32_t passed[] = { LC_ERR_NOSYS, LC_ERR_PERM, LC_ERR_MFILE, LC_ERR_NOMEM };
     for (size_t i = 0; i < 4; i++) {
         fake_reset();
         fake.setup_result = -passed[i];
-        TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), passed[i]);
+        TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ, lio_loop_ops), passed[i]);
         TEST_ASSERT_EQ(fake.closes, 0);
         TEST_ASSERT_EQ(ring.fd, -1);
     }
@@ -448,14 +501,14 @@ static void test_ring_set_up_errors(void) {
     fake_reset();
     fake.map_fails = 1;
     fake.map_error = LC_ERR_NOMEM;
-    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ, lio_loop_ops), LC_ERR_NOMEM);
     TEST_ASSERT_EQ(fake.closes, 1);
     TEST_ASSERT_EQ(fake.unmaps, 0);
 
     fake_reset();
     fake.map_fails = 2;
     fake.map_error = LC_ERR_AGAIN;   /* as madvise(MADV_DONTFORK) can */
-    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ), LC_ERR_AGAIN);
+    TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ, lio_loop_ops), LC_ERR_AGAIN);
     TEST_ASSERT_EQ(fake.closes, 1);
     TEST_ASSERT_EQ(fake.unmaps, 1);
     TEST_ASSERT(fake.unmapped[0] == (void *)fake_queues);
@@ -491,6 +544,91 @@ static void test_ring_a_loop_on_a_report_that_does_not_fit(void) {
     TEST_ASSERT_EQ(fake.closes, 1);
     TEST_ASSERT_EQ(fake.unmaps, 2);
     TEST_ASSERT_EQ(open_fds(), before);
+}
+
+/* ===== Restrictions =====
+ *
+ * A kernel that refuses the ring's restrictions leaves no ring: the set-up
+ * gives LC_ERR_OPNOTSUPP for EINVAL, restrictions or an opcode the kernel
+ * does not know, and the errno for any other, with the fd closed and
+ * nothing mapped; and no loop is made on such a kernel, with nothing left
+ * open. */
+static void test_ring_without_its_restrictions_there_is_no_ring(void) {
+    const lc_sysret refused[] = { -LC_ERR_INVAL, -LC_ERR_NOMEM, -LC_ERR_PERM, -LC_ERR_FAULT, -LC_ERR_BUSY };
+    const int32_t gives[] = { LC_ERR_OPNOTSUPP, LC_ERR_NOMEM, LC_ERR_PERM, LC_ERR_FAULT, LC_ERR_BUSY };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        fake_reset();
+        fake.restrict_result = refused[i];
+        lio_ring ring;
+        TEST_ASSERT_EQ(lio_ring_setup(&ring, &fake_kernel, SQ, CQ, lio_loop_ops), gives[i]);
+        TEST_ASSERT_EQ(fake.registers, 1);
+        TEST_ASSERT_EQ(fake.maps, 0);
+        TEST_ASSERT_EQ(fake.closes, 1);
+        TEST_ASSERT_EQ(fake.closed_fd, FAKE_FD);
+        TEST_ASSERT_EQ(ring.fd, -1);
+    }
+
+    int32_t before = open_fds();
+    fake_reset();
+    fake.restrict_result = -LC_ERR_INVAL;
+    lc_result_ptr made = lio_loop_create_on(&fake_kernel);
+    TEST_ASSERT_EQ(made.error, LC_ERR_OPNOTSUPP);
+    TEST_ASSERT_NULL(made.value);
+    TEST_ASSERT_EQ(fake.maps, 0);
+    TEST_ASSERT_EQ(fake.closes, 1);
+    TEST_ASSERT_EQ(open_fds(), before);
+}
+
+/* Whether the register calls from the `first`th on are the restrictions
+ * of the loop's opcodes, with no SQE flag, then the enable, and no other */
+static bool restricted_then_enabled(int32_t first) {
+    uint64_t ops = 0;
+    uint32_t sqe_flags = 1;
+    return fake.registers == first + 2 && first + 1 < 8 &&
+           fake.register_opcodes[first] == LIO_IORING_REGISTER_RESTRICTIONS &&
+           fake.register_opcodes[first + 1] == LIO_IORING_REGISTER_ENABLE_RINGS &&
+           fake_restrictions(&ops, &sqe_flags) && ops == lio_loop_ops && sqe_flags == 0;
+}
+
+static int32_t run_the_loop(void *loop) {
+    lio_loop_run(loop);
+    return 0;
+}
+
+/* A ring made again, as for a run on another thread, or in a child of
+ * fork, is restricted before it is enabled, as the first was. A run with
+ * no listener and no connection returns at once, having taken the ring. */
+static void test_ring_a_ring_made_again_is_restricted_too(void) {
+    fake_reset();
+    lc_result_ptr made = lio_loop_create_on(&fake_kernel);
+    TEST_REQUIRE_PTR_OK(made);
+    lio_loop *loop = made.value;
+    TEST_ASSERT_EQ(fake.registers, 1);   /* restricted as it is made */
+    lc_thread thread;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
+    lc_thread_join(&thread);
+    TEST_ASSERT(restricted_then_enabled(0));   /* and enabled by the first run */
+
+    /* A run on another thread: a ring of its own */
+    fake.restriction_count = 0;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
+    lc_thread_join(&thread);
+    TEST_ASSERT_EQ(fake.setups, 2);
+    TEST_ASSERT(restricted_then_enabled(2));
+
+    /* A run in a child of fork: a ring of the child's */
+    fake.restriction_count = 0;
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        lio_loop_run(loop);
+        lc_kernel_exit(fake.setups == 3 && restricted_then_enabled(4) ? 0 : 10);
+    }
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status & 0x7f, 0);
+    TEST_ASSERT_EQ((status >> 8) & 0xff, 0);
+    lio_loop_destroy(loop);
 }
 
 /* ===== The indexes the kernel writes ===== */
@@ -617,6 +755,7 @@ static void test_ring_stages_what_its_queues_have_room_for(void) {
     fake.consume = true;
     lio_ring ring;
     fake_ring(&ring);
+    lc_bytes_fill(fake_sqes, 0xFF, sizeof fake_sqes);
     for (uint32_t i = 0; i < SQ; i++) TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, i));
     TEST_ASSERT(!lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, SQ));   /* the SQ is full */
     TEST_ASSERT_EQ(lio_ring_submit(&ring), (lc_sysret)SQ);
@@ -636,6 +775,11 @@ static void test_ring_stages_what_its_queues_have_room_for(void) {
     TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 1), 1u);
     TEST_ASSERT(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, CQ));
     TEST_ASSERT(!lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, CQ + 1));
+    /* Each SQE the kernel took carried no flag, IOSQE_ASYNC and
+     * IOSQE_CQE_SKIP_SUCCESS among them, though its memory held every
+     * flag before it was staged: a stage writes the whole SQE, and the
+     * loop's requests are all staged so */
+    TEST_ASSERT_EQ(fake.sqe_flags_taken, 0);
 }
 
 /* A completion that no SQE of the ring's made, as another ring can send
@@ -791,7 +935,7 @@ static int32_t ring_mappings(void) {
 
 /* A ring on Linux, enabled on this thread */
 static void linux_ring(lio_ring *ring) {
-    TEST_REQUIRE_EQ(lio_ring_setup(ring, &lio_ring_linux, SQ, CQ), 0);
+    TEST_REQUIRE_EQ(lio_ring_setup(ring, &lio_ring_linux, SQ, CQ, lio_loop_ops), 0);
     TEST_REQUIRE_EQ(lio_ring_enable(ring), 0);
 }
 
@@ -881,7 +1025,7 @@ static int32_t enable_and_probe(void *arg) {
 
 static void test_ring_on_linux_takes_enters_of_its_issuer_only(void) {
     if (!have_ring) TEST_SKIP(NO_RING);
-    TEST_REQUIRE_EQ(lio_ring_setup(&threads_ring, &lio_ring_linux, SQ, CQ), 0);
+    TEST_REQUIRE_EQ(lio_ring_setup(&threads_ring, &lio_ring_linux, SQ, CQ, lio_loop_ops), 0);
     TEST_ASSERT_EQ(lio_ring_probe(&threads_ring), -LC_ERR_BADFD);   /* disabled */
     lc_thread other;
     TEST_REQUIRE_OK(lc_thread_create(&other, enable_and_probe, NULL));
@@ -920,6 +1064,265 @@ static void test_ring_on_linux_reaches_no_child(void) {
     TEST_ASSERT_EQ(ring_mappings(), before);
 }
 
+/* ===== On Linux: the restrictions =====
+ *
+ * The ring is restricted to the loop's opcodes, lio_loop_ops. Every other
+ * opcode the kernel knows completes with -EACCES, and each it does not
+ * know with -EINVAL; each of the loop's is taken, and fails as it runs,
+ * on no fd or no time, or cancelling nothing, never with -EACCES. Each SQE
+ * flag is refused, -EACCES, on an opcode of the loop's that takes it. Once
+ * the ring is enabled, every io_uring_register call the kernel knows is
+ * refused, -EACCES, and the restrictions cannot be widened, before the
+ * enable or after it. A ring made again, for a run on another thread or
+ * in a child of fork, refuses an opcode not on the list too. None of it
+ * needs a kernel newer than 6.1: the count of opcodes is the running
+ * kernel's own, which IORING_REGISTER_PROBE gives. */
+
+#define OP_NOP      0        /* IORING_OP_NOP, which the loop does not submit */
+#define NOT_THERE   0xC0FFEEULL   /* a tag no request has, for a cancel to find nothing */
+
+/* Opcodes past those of Linux 6.12, IORING_OP_LAST of its UAPI header: a
+ * later kernel may refuse one with -EINVAL before it looks at the ring's
+ * restrictions, as one that needs a 128-byte SQE, which the ring's are
+ * not. Each is refused either way, and the test says which. */
+#define OPS_OF_6_12 58
+
+/* The opcodes the kernel knows, one more than the last, as
+ * IORING_REGISTER_PROBE reports it on a ring of the test's own, which has
+ * no restrictions; 0 if it cannot be asked */
+static uint32_t kernel_ops(void) {
+    lio_uring_params params;
+    lc_bytes_fill(&params, 0, sizeof params);
+    lc_sysret fd = lio_ring_linux.setup(1, &params);
+    if (fd < 0) return 0;
+    lio_uring_probe probe;
+    lc_bytes_fill(&probe, 0, sizeof probe);
+    lc_sysret got = lio_ring_linux.register_ring((int32_t)fd, LIO_IORING_REGISTER_PROBE, &probe, 0);
+    lc_kernel_close_file((int32_t)fd);
+    return got < 0 ? 0 : (uint32_t)probe.last_op + 1;
+}
+
+static bool on_the_list(uint32_t op) {
+    return op < 64 && (lio_loop_ops & LIO_RING_OP(op)) != 0;
+}
+
+static void say_op(const char *what, uint32_t op, int32_t res) {
+    say("  ");
+    say(what);
+    say(": opcode ");
+    lc_print_unsigned(TEST_FD, op);
+    say(" completed with ");
+    lc_print_signed(TEST_FD, res);
+    say("\n");
+}
+
+static void test_ring_on_linux_refuses_every_opcode_not_on_its_list(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    uint32_t known = kernel_ops();
+    TEST_REQUIRE(known > LIO_IORING_OP_RECV);   /* each of the loop's is known, since 5.6 */
+    lio_ring ring;
+    linux_ring(&ring);
+
+    /* Every opcode a byte holds, each tagged with its number: those of the
+     * loop's as each fails at once where it runs, an accept, a receive, a
+     * send and a read on no fd, a timeout with no time to read, and a
+     * cancel of a request that is not there; every other with nothing */
+    for (uint32_t op = 0; op < 256; op++) {
+        uint32_t len = op == LIO_IORING_OP_TIMEOUT ? 1 : 0;
+        uint64_t addr = op == LIO_IORING_OP_ASYNC_CANCEL ? NOT_THERE : 0;
+        TEST_REQUIRE(lio_ring_stage(&ring, (uint8_t)op, -1, addr, len, 0, op));
+    }
+    lio_uring_cqe got[256];
+    TEST_REQUIRE_EQ(linux_wait(&ring, got, 256), 256u);
+
+    int32_t wrong = 0, refused = 0, taken = 0, before_restrictions = 0;
+    bool seen[256] = { false };
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t op = (uint32_t)got[i].user_data;
+        int32_t res = got[i].res;
+        if (op >= 256 || seen[op]) {
+            wrong++;
+            continue;
+        }
+        seen[op] = true;
+        if (on_the_list(op)) {
+            if (res >= 0 || res == -LC_ERR_ACCES) {
+                wrong++;
+                say_op("refused, though the loop submits it", op, res);
+            } else {
+                taken++;
+            }
+        } else if (op >= known) {
+            if (res != -LC_ERR_INVAL) {
+                wrong++;
+                say_op("not refused as unknown", op, res);
+            }
+        } else if (res == -LC_ERR_ACCES) {
+            refused++;
+        } else if (op >= OPS_OF_6_12 && res == -LC_ERR_INVAL) {
+            before_restrictions++;
+            say_op("refused before the restrictions", op, res);
+        } else {
+            wrong++;
+            say_op("not refused", op, res);
+        }
+    }
+    say("  the kernel knows ");
+    lc_print_unsigned(TEST_FD, known);
+    say(" opcodes: ");
+    lc_print_signed(TEST_FD, taken);
+    say(" the loop's, taken, ");
+    lc_print_signed(TEST_FD, refused);
+    say(" refused with -EACCES\n");
+    TEST_ASSERT_EQ(wrong, 0);
+    TEST_ASSERT_EQ(taken, __builtin_popcountll(lio_loop_ops));
+    TEST_ASSERT_EQ(refused + before_restrictions + taken, (int32_t)known);
+    TEST_ASSERT_EQ(ring.in_flight, 0u);
+    lio_ring_close(&ring);
+}
+
+static void test_ring_on_linux_refuses_every_sqe_flag(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    lio_ring ring;
+    linux_ring(&ring);
+    /* IO_DRAIN before CQE_SKIP_SUCCESS, after which the kernel refuses a
+     * drain with -EOPNOTSUPP before it looks at the restrictions */
+    const uint8_t flags[] = {
+        LIO_IOSQE_FIXED_FILE, LIO_IOSQE_IO_DRAIN, LIO_IOSQE_IO_LINK, LIO_IOSQE_IO_HARDLINK,
+        LIO_IOSQE_ASYNC, LIO_IOSQE_BUFFER_SELECT, LIO_IOSQE_CQE_SKIP_SUCCESS,
+    };
+    int32_t wrong = 0;
+    for (uint32_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+        /* A cancel of a request that is not there, which gives -ENOENT
+         * where it runs; for BUFFER_SELECT, which a cancel does not take,
+         * a receive on no fd. Each alone in its enter, as a link would
+         * join the next SQE to it. */
+        bool receive = flags[i] == LIO_IOSQE_BUFFER_SELECT;
+        uint8_t op = receive ? LIO_IORING_OP_RECV : LIO_IORING_OP_ASYNC_CANCEL;
+        TEST_REQUIRE(lio_ring_stage(&ring, op, -1, receive ? 0 : NOT_THERE, 0, 0, 100 + i));
+        ring.sqes[(ring.staged - 1) & ring.sq_mask].flags = flags[i];
+        lio_uring_cqe got[1];
+        uint32_t n = linux_wait(&ring, got, 1);
+        if (n != 1 || got[0].user_data != 100 + i || got[0].res != -LC_ERR_ACCES) {
+            wrong++;
+            say("  not refused: the SQE flag ");
+            lc_print_unsigned(TEST_FD, flags[i]);
+            say(", which completed with ");
+            lc_print_signed(TEST_FD, n == 1 ? got[0].res : 0);
+            say("\n");
+        }
+    }
+    TEST_ASSERT_EQ(wrong, 0);
+
+    /* Without a flag, each is taken, and fails as it runs */
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_ASYNC_CANCEL, -1, NOT_THERE, 0, 0, 200));
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_RECV, -1, 0, 0, 0, 201));
+    lio_uring_cqe got[2];
+    TEST_REQUIRE_EQ(linux_wait(&ring, got, 2), 2u);
+    for (uint32_t i = 0; i < 2; i++) {
+        TEST_ASSERT_EQ(got[i].res, got[i].user_data == 200 ? -LC_ERR_NOENT : -LC_ERR_BADF);
+    }
+    lio_ring_close(&ring);
+}
+
+/* A NOP on ring, which the loop's restrictions refuse: what it completes
+ * with, or 1 when it cannot be staged or does not complete within 2 s */
+static int32_t nop_on(lio_ring *ring) {
+    if (!lio_ring_stage(ring, OP_NOP, -1, 0, 0, 0, 77)) return 1;
+    lio_uring_cqe got[1];
+    if (linux_wait(ring, got, 1) != 1 || got[0].user_data != 77) return 1;
+    return got[0].res;
+}
+
+static void test_ring_on_linux_takes_no_register_call_once_enabled(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    lio_ring ring;
+    TEST_REQUIRE_EQ(lio_ring_setup(&ring, &lio_ring_linux, SQ, CQ, lio_loop_ops), 0);
+
+    /* Restrictions that would allow a NOP, and every SQE flag: the kernel
+     * takes a ring's restrictions once, so these are refused, before the
+     * enable with -EBUSY, and after it with -EACCES */
+    lio_uring_restriction wider[2];
+    lc_bytes_fill(wider, 0, sizeof wider);
+    wider[0].opcode = LIO_IORING_RESTRICTION_SQE_OP;
+    wider[0].value = OP_NOP;
+    wider[1].opcode = LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED;
+    wider[1].value = 0x7f;
+    TEST_ASSERT_EQ(lio_ring_linux.register_ring(ring.fd, LIO_IORING_REGISTER_RESTRICTIONS, wider, 2),
+                   -LC_ERR_BUSY);
+    TEST_REQUIRE_EQ(lio_ring_enable(&ring), 0);
+    TEST_ASSERT_EQ(lio_ring_linux.register_ring(ring.fd, LIO_IORING_REGISTER_RESTRICTIONS, wider, 2),
+                   -LC_ERR_ACCES);
+
+    /* Every io_uring_register call, from the issuer, with nothing: each the
+     * kernel knows is refused with -EACCES, each it does not know with
+     * -EINVAL, and the first are all of 6.1's, 26 */
+    int32_t refused = 0, wrong = 0;
+    uint32_t unknown_from = 64;
+    for (uint32_t op = 0; op < 64; op++) {
+        lc_sysret got = lio_ring_linux.register_ring(ring.fd, op, NULL, 0);
+        if (got == -LC_ERR_ACCES && unknown_from == 64) {
+            refused++;
+        } else if (got == -LC_ERR_INVAL) {
+            if (unknown_from == 64) unknown_from = op;
+        } else {
+            wrong++;
+            say("  io_uring_register ");
+            lc_print_unsigned(TEST_FD, op);
+            say(" gave ");
+            lc_print_signed(TEST_FD, got);
+            say("\n");
+        }
+    }
+    say("  the kernel knows ");
+    lc_print_unsigned(TEST_FD, unknown_from);
+    say(" register calls, each refused\n");
+    TEST_ASSERT_EQ(wrong, 0);
+    TEST_ASSERT(refused >= 26);
+    TEST_ASSERT_EQ((uint32_t)refused, unknown_from);
+    TEST_ASSERT_EQ(nop_on(&ring), -LC_ERR_ACCES);   /* not widened */
+    lio_ring_close(&ring);
+}
+
+/* A run on another thread, and one in a child of fork, each with a ring
+ * made again: a NOP on it, from the thread that ran the loop, its issuer */
+static lio_loop *again_loop;
+static _Atomic(int32_t) again_nop;
+
+static int32_t run_and_try_a_nop(void *arg) {
+    (void)arg;
+    lio_loop_run(again_loop);
+    atomic_store(&again_nop, nop_on((lio_ring *)lio_loop_ring(again_loop)));
+    return 0;
+}
+
+static void test_ring_on_linux_a_ring_made_again_is_restricted_too(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    lc_result_ptr made = lio_loop_create_ex();
+    TEST_REQUIRE_PTR_OK(made);
+    again_loop = made.value;
+    int32_t first_fd = lio_loop_ring(again_loop)->fd;
+    for (int32_t run = 0; run < 2; run++) {
+        atomic_store(&again_nop, 1);
+        lc_thread thread;
+        TEST_REQUIRE_OK(lc_thread_create(&thread, run_and_try_a_nop, NULL));
+        lc_thread_join(&thread);
+        TEST_ASSERT_EQ(atomic_load(&again_nop), -LC_ERR_ACCES);
+    }
+    TEST_ASSERT_EQ(lio_loop_ring(again_loop)->fd, first_fd);   /* closed, and its fd taken again */
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        lio_loop_run(again_loop);
+        lc_kernel_exit(nop_on((lio_ring *)lio_loop_ring(again_loop)) == -LC_ERR_ACCES ? 0 : 10);
+    }
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status & 0x7f, 0);
+    TEST_ASSERT_EQ((status >> 8) & 0xff, 0);
+    lio_loop_destroy(again_loop);
+}
+
 #ifdef LC_FAULTINJECT
 
 /* A mapping that cannot be marked MADV_DONTFORK is not kept, nor is the
@@ -934,7 +1337,7 @@ static void test_ring_on_linux_keeps_no_mapping_a_child_would_get(void) {
         lc_result rule = lc_fault_arm(&refuse);
         TEST_REQUIRE_OK(rule);
         lio_ring ring;
-        int32_t got = lio_ring_setup(&ring, &lio_ring_linux, SQ, CQ);
+        int32_t got = lio_ring_setup(&ring, &lio_ring_linux, SQ, CQ, lio_loop_ops);
         uint64_t hits = lc_fault_hits(rule.value);
         lc_fault_disarm(rule.value);
         TEST_ASSERT_EQ(hits, 1u);
@@ -952,13 +1355,15 @@ int main(int argc, char **argv, char **envp) {
     test_init(argc, argv);
 
     lio_ring probe;
-    have_ring = lio_ring_setup(&probe, &lio_ring_linux, SQ, CQ) == 0;
+    have_ring = lio_ring_setup(&probe, &lio_ring_linux, SQ, CQ, lio_loop_ops) == 0;
     if (have_ring) lio_ring_close(&probe);
 
     TEST_RUN(test_ring_is_set_up_as_reported);
     TEST_RUN(test_ring_refuses_each_report_that_does_not_fit);
     TEST_RUN(test_ring_set_up_errors);
     TEST_RUN(test_ring_a_loop_on_a_report_that_does_not_fit);
+    TEST_RUN(test_ring_without_its_restrictions_there_is_no_ring);
+    TEST_RUN(test_ring_a_ring_made_again_is_restricted_too);
     TEST_RUN(test_ring_completions_up_to_the_queues_entries);
     TEST_RUN(test_ring_a_cq_tail_past_the_entries_stops_the_program);
     TEST_RUN(test_ring_a_cq_tail_behind_the_head_stops_the_program);
@@ -975,6 +1380,10 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ring_on_linux_says_when_it_holds_work);
     TEST_RUN(test_ring_on_linux_takes_enters_of_its_issuer_only);
     TEST_RUN(test_ring_on_linux_reaches_no_child);
+    TEST_RUN(test_ring_on_linux_refuses_every_opcode_not_on_its_list);
+    TEST_RUN(test_ring_on_linux_refuses_every_sqe_flag);
+    TEST_RUN(test_ring_on_linux_takes_no_register_call_once_enabled);
+    TEST_RUN(test_ring_on_linux_a_ring_made_again_is_restricted_too);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_ring_on_linux_keeps_no_mapping_a_child_would_get);
 #endif

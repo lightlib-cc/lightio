@@ -59,6 +59,23 @@ SAME_VALUE(LIO_IORING_OFF_SQES, IORING_OFF_SQES)
 SAME_VALUE(LIO_IORING_ENTER_GETEVENTS, IORING_ENTER_GETEVENTS)
 SAME_VALUE(LIO_IORING_REGISTER_ENABLE_RINGS, IORING_REGISTER_ENABLE_RINGS)
 
+/* The restrictions src/ring.c registers: io_uring_register's opcode, and
+ * what each restriction allows (enums) */
+SAME_VALUE(LIO_IORING_REGISTER_RESTRICTIONS, IORING_REGISTER_RESTRICTIONS)
+SAME_VALUE(LIO_IORING_RESTRICTION_SQE_OP, IORING_RESTRICTION_SQE_OP)
+SAME_VALUE(LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED, IORING_RESTRICTION_SQE_FLAGS_ALLOWED)
+
+/* What only the tests use: each SQE flag, and the probe's opcode (an
+ * enum) */
+SAME_VALUE(LIO_IOSQE_FIXED_FILE, IOSQE_FIXED_FILE)
+SAME_VALUE(LIO_IOSQE_IO_DRAIN, IOSQE_IO_DRAIN)
+SAME_VALUE(LIO_IOSQE_IO_LINK, IOSQE_IO_LINK)
+SAME_VALUE(LIO_IOSQE_IO_HARDLINK, IOSQE_IO_HARDLINK)
+SAME_VALUE(LIO_IOSQE_ASYNC, IOSQE_ASYNC)
+SAME_VALUE(LIO_IOSQE_BUFFER_SELECT, IOSQE_BUFFER_SELECT)
+SAME_VALUE(LIO_IOSQE_CQE_SKIP_SUCCESS, IOSQE_CQE_SKIP_SUCCESS)
+SAME_VALUE(LIO_IORING_REGISTER_PROBE, IORING_REGISTER_PROBE)
+
 /* accept4's SOCK_CLOEXEC, which the kernel's include/linux/net.h, not
  * UAPI, defines as O_CLOEXEC. */
 SAME_VALUE(LIO_SOCK_CLOEXEC, O_CLOEXEC)
@@ -126,6 +143,24 @@ SAME_SIZE(lio_uring_cqe, struct io_uring_cqe)
 SAME_FIELD(lio_uring_cqe, user_data, struct io_uring_cqe)
 SAME_FIELD(lio_uring_cqe, res, struct io_uring_cqe)
 SAME_FIELD(lio_uring_cqe, flags, struct io_uring_cqe)
+
+/* A restriction, whose value is its union's member: sqe_op, sqe_flags or
+ * register_op */
+SAME_SIZE(lio_uring_restriction, struct io_uring_restriction)
+SAME_FIELD(lio_uring_restriction, opcode, struct io_uring_restriction)
+SAME_FIELD_AS(lio_uring_restriction, value, struct io_uring_restriction, sqe_op)
+SAME_FIELD_AS(lio_uring_restriction, value, struct io_uring_restriction, sqe_flags)
+SAME_FIELD_AS(lio_uring_restriction, value, struct io_uring_restriction, register_op)
+SAME_FIELD(lio_uring_restriction, resv, struct io_uring_restriction)
+SAME_FIELD(lio_uring_restriction, resv2, struct io_uring_restriction)
+
+/* The probe, which the tests make: its header, without the array of ops,
+ * whose size the UAPI's flexible array does not add to */
+SAME_SIZE(lio_uring_probe, struct io_uring_probe)
+SAME_FIELD(lio_uring_probe, last_op, struct io_uring_probe)
+SAME_FIELD(lio_uring_probe, ops_len, struct io_uring_probe)
+SAME_FIELD(lio_uring_probe, resv, struct io_uring_probe)
+SAME_FIELD(lio_uring_probe, resv2, struct io_uring_probe)
 
 /* io_uring_setup's params, and the offsets it reports in them */
 SAME_SIZE(lio_sqring_offsets, struct io_sqring_offsets)

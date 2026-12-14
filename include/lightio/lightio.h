@@ -64,18 +64,33 @@ typedef void (*lio_handler)(lio_stream *stream);
 
 /* Create an event loop with its own io_uring ring, and an eventfd by which
  * lio_loop_stop wakes it. Both fds are close-on-exec. Returns NULL when one
- * cannot be made, as where io_uring is not available. lightio takes one of
- * the LC_TLS_MAX_KEYS keys of <lightc/thread.h>, for each thread's current
- * loop, which the first create of the process makes: when every key is
- * taken by then, no loop can be made, and every create returns NULL. */
+ * cannot be made, as where io_uring is not available.
+ *
+ * The ring can do only what the loop does. Before it is enabled, it is
+ * restricted (IORING_REGISTER_RESTRICTIONS) to the operations the loop
+ * submits: an accept, a receive, a send, a read of the loop's eventfd, a
+ * timeout and a cancel. The kernel refuses any other, and any request
+ * with an SQE flag, and once the ring is enabled every io_uring_register
+ * call, so that a defect that wrote a request of another kind into the
+ * ring could not open a file or connect a socket through it, which a
+ * seccomp filter, which sees only io_uring_enter, would not see. The
+ * restrictions cannot be widened, and a ring the loop makes again, for a
+ * run on another thread or in a child of fork, has them too. Where the
+ * kernel will not take them, no ring is made, and no loop.
+ *
+ * lightio takes one of the LC_TLS_MAX_KEYS keys of <lightc/thread.h>, for
+ * each thread's current loop, which the first create of the process makes:
+ * when every key is taken by then, no loop can be made, and every create
+ * returns NULL. */
 lio_loop *lio_loop_create(void);
 
 /* Create an event loop as lio_loop_create does, and say why one cannot be
  * made, where lio_loop_create returns NULL. .error is LC_ERR_NOMEM, or the
- * errno of io_uring_setup: LC_ERR_NOSYS or LC_ERR_PERM where io_uring is
- * not available or not allowed, and LC_ERR_MFILE at the fd limit. It is
- * LC_ERR_OPNOTSUPP where io_uring lacks a set-up flag of Linux 6.1's that
- * the ring needs, or reports queues that do not fit the memory it maps for
+ * errno of io_uring_setup, or of io_uring_register as it restricts the
+ * ring: LC_ERR_NOSYS or LC_ERR_PERM where io_uring is not available or not
+ * allowed, and LC_ERR_MFILE at the fd limit. It is LC_ERR_OPNOTSUPP where
+ * io_uring lacks a set-up flag of Linux 6.1's that the ring needs, or the
+ * restrictions, or reports queues that do not fit the memory it maps for
  * them, and the errno of mmap or madvise where the ring's queues cannot be
  * mapped, or kept from a child of fork, as LC_ERR_NOMEM. The eventfd can
  * meet the fd limit too, with LC_ERR_MFILE or LC_ERR_NFILE. It is

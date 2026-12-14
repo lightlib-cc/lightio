@@ -1,8 +1,9 @@
 /*
  * lightio_kernel.h — lightio's own copies of the kernel values it uses that
  * lightc's public headers do not give: io_uring's structs, flags and
- * opcodes, which src/ring.c sets the ring up with and src/lightio.c writes
- * its requests with; the accept4 flag of its accepts, send's flag that
+ * opcodes, which src/ring.c sets the ring up and restricts it with and
+ * src/lightio.c writes its requests with, and a few that only the tests
+ * use; the accept4 flag of its accepts, send's flag that
  * keeps a peer's reset from raising SIGPIPE, the mmap flag of the ring's
  * mappings, and the timespec its timeouts read. They belong to lightio,
  * not to lightc: src/ring.c and src/lightio.c include lightc's public
@@ -135,9 +136,51 @@ typedef struct {
 /* io_uring_enter's flag that waits for min_complete completions */
 #define LIO_IORING_ENTER_GETEVENTS      (1U << 0)
 
-/* io_uring_register's opcode that enables a ring set up disabled (5.10),
- * an enum of <linux/io_uring.h> */
+/* io_uring_register's opcodes, an enum of <linux/io_uring.h>: the
+ * restrictions of a ring set up disabled, which allow it what it may do
+ * once enabled (Linux 5.10); and the enable (5.10). */
+#define LIO_IORING_REGISTER_RESTRICTIONS 11
 #define LIO_IORING_REGISTER_ENABLE_RINGS 12
+
+/* struct io_uring_restriction, 16 bytes, an array of which
+ * IORING_REGISTER_RESTRICTIONS takes: what each allows, its opcode, an
+ * SQE opcode, or the SQE flags allowed, as its value, its union's member
+ * sqe_op or sqe_flags. A ring with restrictions allows no other opcode,
+ * no flag but those, and, once enabled, no io_uring_register call but
+ * those of IORING_RESTRICTION_REGISTER_OP, which the ring has none of. */
+#define LIO_IORING_RESTRICTION_SQE_OP            1
+#define LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED 2
+
+typedef struct {
+    uint16_t opcode;
+    uint8_t  value;
+    uint8_t  resv;
+    uint32_t resv2[3];
+} lio_uring_restriction;
+
+/* --- io_uring: what only the tests use ---
+ *
+ * The SQE flags, IOSQE_*, none of which the ring sets or allows, which
+ * the tests submit to see each refused; and the probe of the opcodes the
+ * kernel knows (Linux 5.6), IORING_REGISTER_PROBE, which writes struct
+ * io_uring_probe, here without its array of ops, whose last_op is the
+ * last opcode the kernel knows. */
+#define LIO_IOSQE_FIXED_FILE        (1U << 0)
+#define LIO_IOSQE_IO_DRAIN          (1U << 1)
+#define LIO_IOSQE_IO_LINK           (1U << 2)
+#define LIO_IOSQE_IO_HARDLINK       (1U << 3)
+#define LIO_IOSQE_ASYNC             (1U << 4)
+#define LIO_IOSQE_BUFFER_SELECT     (1U << 5)
+#define LIO_IOSQE_CQE_SKIP_SUCCESS  (1U << 6)
+
+#define LIO_IORING_REGISTER_PROBE   8
+
+typedef struct {
+    uint8_t  last_op;
+    uint8_t  ops_len;
+    uint16_t resv;
+    uint32_t resv2[3];
+} lio_uring_probe;
 
 /* --- Sockets, memory and time --- */
 

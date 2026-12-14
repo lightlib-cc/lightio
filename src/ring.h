@@ -32,6 +32,17 @@
  * All six are in Linux 6.1. Neither SQPOLL nor IOPOLL is: the loop's own
  * thread submits, in its enters.
  *
+ * Restrictions. Before it is enabled, the ring is restricted, with
+ * IORING_REGISTER_RESTRICTIONS (Linux 5.10), to the opcodes its set-up is
+ * given, the loop's own (lio_loop_ops in src/lightio.c): any other SQE
+ * completes with -EACCES, as does an SQE with any flag (IOSQE_*), and once
+ * it is enabled no io_uring_register call is taken, -EACCES too. The
+ * kernel takes restrictions once, on a ring not yet enabled, so they
+ * cannot be widened later. A seccomp filter sees io_uring_enter, not the
+ * requests inside the ring: the restrictions are what holds the ring to
+ * what the loop does. A ring whose restrictions the kernel refuses is not
+ * kept: there is no ring without them.
+ *
  * Bounds. What the kernel reports at set-up, the sizes of the queues, the
  * features, and where each field of the queues is in their mapping, is
  * checked to fall inside the mappings before any of it is used; a ring
@@ -143,15 +154,23 @@ typedef struct {
 #define LIO_RING_HEADER_MAX  4096
 #define LIO_RING_ALIGN_MAX   256
 
+/* A set of opcodes, each below 64, as a ring's restrictions allow them:
+ * opcode n's bit is LIO_RING_OP(n) */
+#define LIO_RING_OP(opcode) (1ULL << (opcode))
+
 /* Set up a ring of sq_entries SQEs and cq_entries completions, each a
- * power of two, the second no smaller than the first, on kernel, disabled.
- * 0, or the errno: io_uring_setup's, such as LC_ERR_NOSYS, LC_ERR_PERM or
- * LC_ERR_MFILE; mmap's or madvise's, with nothing left open or mapped; or
+ * power of two, the second no smaller than the first, on kernel, disabled,
+ * and restricted to the opcodes of `ops`, with no SQE flag and no
+ * io_uring_register call once enabled. 0, or the errno: io_uring_setup's,
+ * such as LC_ERR_NOSYS, LC_ERR_PERM or LC_ERR_MFILE; io_uring_register's
+ * for the restrictions, such as LC_ERR_NOMEM; mmap's or madvise's; or
  * LC_ERR_OPNOTSUPP for a kernel that lacks a flag or a feature the ring
- * needs (io_uring_setup refuses a flag it does not know with EINVAL), or
- * whose report at set-up fails the checks above, the ring then closed. */
+ * needs, as io_uring_setup refuses a flag it does not know, and
+ * io_uring_register restrictions or an opcode it does not know, with
+ * EINVAL, or whose report at set-up fails the checks above. With an
+ * errno, nothing is left open or mapped. */
 int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t sq_entries,
-                       uint32_t cq_entries);
+                       uint32_t cq_entries, uint64_t ops);
 
 /* Enable the ring, set up disabled, from the thread that is to be its
  * issuer: the only one whose enters it then takes. 0, or the errno of
@@ -225,10 +244,17 @@ bool lio_ring_run_deferred(lio_ring *ring, uint32_t most);
  * has returned. */
 [[nodiscard]] lc_result_ptr lio_loop_create_on(const lio_ring_kernel *kernel);
 
+/* The opcodes the loop submits, which its ring allows: src/lightio.c says
+ * which call submits each */
+extern const uint64_t lio_loop_ops;
+
+/* The counts, and the opcodes the loop has staged on its rings since it
+ * was made */
 typedef struct {
     uint64_t passes;
     uint64_t enters;
     uint64_t most_enters_in_a_pass;
+    uint64_t ops_staged;
 } lio_loop_counts;
 
 lio_loop_counts lio_loop_counts_of(const lio_loop *loop);

@@ -2071,6 +2071,66 @@ static void test_lightio_enters_the_kernel_once_a_pass(void) {
     lio_loop_destroy(loop);
 }
 
+/* ===== The ring allows what the loop submits, and no more =====
+ *
+ * The loop's ring is restricted to lio_loop_ops (src/lightio.c), and the
+ * loop stops the program before it stages any other opcode, so every
+ * opcode it stages is on the list. A run that goes through each kind of
+ * the loop's requests stages every opcode on the list, so the list holds
+ * none that the loop does not submit: a handler reads the client's bytes,
+ * writes them back, sleeps, then reads again from a client that sends
+ * nothing more, a read that the idle limit cancels; the run's tick waits
+ * for its deadline; and the stop's drain cancels the accept and the read
+ * of the loop's eventfd. The restriction holds as the loop runs: a read,
+ * a write and a sleep give what they would on a ring without it.
+ */
+
+#define OPS_IDLE_MS 100
+
+static _Atomic(int32_t) ops_done;
+static int32_t ops_results[4];
+
+static void use_every_op(lio_stream *stream) {
+    uint8_t bytes[8];
+    ops_results[0] = lio_read(stream, bytes, sizeof bytes);
+    ops_results[1] = lio_write(stream, bytes, ops_results[0] > 0 ? (uint32_t)ops_results[0] : 1);
+    ops_results[2] = lio_sleep(stream, 1);
+    ops_results[3] = lio_read(stream, bytes, sizeof bytes);
+    atomic_store(&ops_done, 1);
+}
+
+static void test_lightio_its_ring_allows_what_it_submits(void) {
+    if (!io_uring_available) TEST_SKIP(NO_IO_URING);
+    lio_loop *loop;
+    lc_thread server;
+    uint16_t port = serve_with_limit(&loop, OPS_IDLE_MS, use_every_op, &server);
+    TEST_REQUIRE_NEQ(port, 0);
+    lc_result client = lc_socket_connect_to(127, 0, 0, 1, port);
+    TEST_REQUIRE_OK(client);
+    int32_t fd = (int32_t)client.value;
+    TEST_REQUIRE_OK(lc_socket_send(fd, "ops", 3));
+    char back[3];
+    size_t have = 0;
+    while (have < sizeof back) {
+        lc_result got = lc_socket_receive(fd, back + have, sizeof back - have);
+        TEST_REQUIRE(lc_is_ok(got) && got.value > 0);
+        have += (size_t)got.value;
+    }
+    TEST_ASSERT(lc_string_equal(back, 3, "ops", 3));
+    bool done = wait_at_most(&ops_done, 1, 10 * OPS_IDLE_MS + 2000);
+    stop_and_join(loop, &server);
+    lc_socket_close(fd);
+    lio_loop_counts counts = lio_loop_counts_of(loop);
+    TEST_ASSERT(done);
+    TEST_ASSERT_EQ(ops_results[0], 3);
+    TEST_ASSERT_EQ(ops_results[1], 3);
+    TEST_ASSERT_EQ(ops_results[2], 0);
+    TEST_ASSERT_EQ(ops_results[3], -LC_ERR_TIMEDOUT);
+    TEST_ASSERT_EQ(counts.ops_staged, lio_loop_ops);
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
+    lio_loop_destroy(loop);
+}
+
 /* ===== <lightio/version.h>: the version and the feature macros =====
  *
  * lio_version() is the three version macros as one number. Each feature
@@ -2149,6 +2209,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_lightio_a_late_cancel_does_not_touch_the_next_request);
     TEST_RUN(test_lightio_completions_that_match_nothing_stop_the_program);
     TEST_RUN(test_lightio_enters_the_kernel_once_a_pass);
+    TEST_RUN(test_lightio_its_ring_allows_what_it_submits);
     TEST_RUN(test_lightio_version_and_feature_macros);
 
     return test_main();

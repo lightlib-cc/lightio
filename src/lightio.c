@@ -293,10 +293,12 @@ struct lio_loop {
     /* The errno of the io_uring failure that stopped the loop, or 0 */
     int32_t              error;
 
-    /* For the tests, through src/ring.h: the passes of the loop's runs, and
-     * the most io_uring_enter calls one of them made */
+    /* For the tests, through src/ring.h: the passes of the loop's runs,
+     * the most io_uring_enter calls one of them made, and the opcodes the
+     * loop has staged, a bit each, as LIO_RING_OP sets it */
     uint64_t             passes;
     uint64_t             most_enters_in_a_pass;
+    uint64_t             ops_staged;
 
     /* The teardown, lio_loop_teardown. pid is the process that made the
      * loop, as getpid gives it: only there are the ring's requests the
@@ -363,13 +365,43 @@ static void set_current_loop(lio_loop *loop) {
  * Internal helpers
  * ======================================================================== */
 
+/* The opcodes the loop submits, and the calls that submit each: its ring
+ * allows these, and no other, nor any SQE flag, which the loop sets none
+ * of, nor any io_uring_register call once enabled, which it makes none of
+ * (lio_ring_setup). Each request goes through lio_stage, which stops the
+ * program at any other opcode, a defect of the loop's.
+ *
+ *   IORING_OP_ACCEPT        the accept of each connection on the listener
+ *                           of lio_tcp_serve (submit_accept)
+ *   IORING_OP_RECV          lio_read
+ *   IORING_OP_SEND          lio_write, with MSG_NOSIGNAL
+ *   IORING_OP_TIMEOUT       lio_sleep; and the loop's own: the backoff of
+ *                           a failed accept (lio_accept_arm), the tick of
+ *                           the idle limit (lio_tick_arm) and the bound of
+ *                           a drain (lio_drain)
+ *   IORING_OP_READ          the read of the loop's eventfd, which
+ *                           lio_loop_stop writes (lio_wake_arm)
+ *   IORING_OP_ASYNC_CANCEL  the idle limit's cancel of a wait past its
+ *                           limit, and of the tick (lio_idle_pass,
+ *                           lio_tick_arm); and a drain's of all in flight,
+ *                           as a run returns and in lio_loop_destroy
+ *                           (lio_drain) */
+const uint64_t lio_loop_ops = LIO_RING_OP(LIO_IORING_OP_ACCEPT) | LIO_RING_OP(LIO_IORING_OP_RECV) |
+                              LIO_RING_OP(LIO_IORING_OP_SEND) | LIO_RING_OP(LIO_IORING_OP_TIMEOUT) |
+                              LIO_RING_OP(LIO_IORING_OP_READ) | LIO_RING_OP(LIO_IORING_OP_ASYNC_CANCEL);
+
+#define LIO_NOT_ALLOWED "lightio: the loop staged an opcode its ring does not allow"
+
 /* Stage an SQE on the loop's ring, at offset 0, for the pass's enter.
  * With the submission queue full, an enter submits what is staged, to make
  * room, and the stage is tried again: the one case in which a pass enters
  * the kernel more than once. False when the second try fails too, as when
- * the kernel refuses what is queued: then nothing was staged. */
+ * the kernel refuses what is queued: then nothing was staged. An opcode
+ * that is not one of lio_loop_ops stops the program. */
 static bool lio_stage(lio_loop *loop, uint8_t opcode, int32_t fd, uint64_t addr,
                       uint32_t len, uint32_t op_flags, uint64_t tag) {
+    if (opcode >= 64 || !(lio_loop_ops & LIO_RING_OP(opcode))) lc_panic(LIO_NOT_ALLOWED);
+    loop->ops_staged |= LIO_RING_OP(opcode);
     if (lio_ring_stage(&loop->ring, opcode, fd, addr, len, op_flags, tag)) return true;
     (void)lio_ring_submit(&loop->ring);
     return lio_ring_stage(&loop->ring, opcode, fd, addr, len, op_flags, tag);
@@ -655,8 +687,9 @@ lc_result_ptr lio_loop_create_on(const lio_ring_kernel *kernel) {
 
     lc_bytes_fill(loop, 0, sizeof(*loop));
 
-    /* The ring, disabled: the thread that runs the loop enables it */
-    int32_t ring_error = lio_ring_setup(&loop->ring, kernel, LIO_SQ_ENTRIES, LIO_CQ_ENTRIES);
+    /* The ring, disabled and restricted to the loop's opcodes: the thread
+     * that runs the loop enables it */
+    int32_t ring_error = lio_ring_setup(&loop->ring, kernel, LIO_SQ_ENTRIES, LIO_CQ_ENTRIES, lio_loop_ops);
     if (ring_error != 0) {
         lc_heap_free(loop);
         return lc_err_ptr(ring_error);
@@ -724,7 +757,8 @@ lio_loop *lio_loop_create(void) {
 
 lio_loop_counts lio_loop_counts_of(const lio_loop *loop) {
     return (lio_loop_counts){ .passes = loop->passes, .enters = loop->ring.enters,
-                              .most_enters_in_a_pass = loop->most_enters_in_a_pass };
+                              .most_enters_in_a_pass = loop->most_enters_in_a_pass,
+                              .ops_staged = loop->ops_staged };
 }
 
 const lio_ring *lio_loop_ring(const lio_loop *loop) {
@@ -1333,9 +1367,9 @@ static void lio_unpark(lio_loop *loop) {
  * thread's enters, so the first run enables the ring the loop was made
  * with, and a later run on the same thread finds it its own. A later run
  * on another thread, of another id or one the ring refuses with EEXIST,
- * sets up a ring of its own and enables it, as the run before drained the
- * last one; so does a run in a child of fork, whose copy of the ring is
- * its parent's. 0, or
+ * sets up a ring of its own, restricted as the first was, and enables it,
+ * as the run before drained the last one; so does a run in a child of
+ * fork, whose copy of the ring is its parent's. 0, or
  * the errno that ends the run before its first pass: the set-up's or the
  * enable's, or EEXIST when the last run could not drain its ring, which is
  * then not given up. */
@@ -1355,7 +1389,7 @@ static int32_t lio_ring_take(lio_loop *loop) {
         if (lio_busy(loop)) return LC_ERR_EXIST;
         lio_ring_close(ring);
     }
-    int32_t error = lio_ring_setup(ring, ring->kernel, LIO_SQ_ENTRIES, LIO_CQ_ENTRIES);
+    int32_t error = lio_ring_setup(ring, ring->kernel, LIO_SQ_ENTRIES, LIO_CQ_ENTRIES, lio_loop_ops);
     if (error != 0) return error;
     return lio_ring_enable(ring);
 }
