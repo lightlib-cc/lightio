@@ -65,8 +65,10 @@ jobs:
       # own then skip; lift that so they run.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The runner's kernel first, whose io_uring the tests run on.
       - name: Configure
         run: |
+          echo "Linux $(uname -r) ($(uname -m))"
           "$CC" --version | head -n 1
           ./configure ${{ matrix.mode }}
       - name: Build

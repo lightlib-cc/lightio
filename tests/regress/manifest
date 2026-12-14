@@ -34,13 +34,15 @@
 # tests are death tests, share tests/regress/lio-misuse.h, which
 # tests/test_lightio.c's death tests use too. Each program
 # that runs a loop needs io_uring and skips, saying why, where the kernel
-# has none.
+# has none, but LIO-deferred-work, whose loop runs on a kernel of its own,
+# through the ring's seam.
 # lio-4's, xm-destroy-inflight-unmap's and LIO-two-enters' fault-rule tests
 # are compiled only in ./configure faultinject.
 
 LIO-accept-at-full      gating
 LIO-coro-stack-align    gating
 LIO-current-slot        gating
+LIO-deferred-work       gating
 LIO-destroy-in-handler  gating
 LIO-foreign-task        gating
 LIO-idle-slots          gating

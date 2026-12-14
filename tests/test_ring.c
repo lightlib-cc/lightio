@@ -75,6 +75,8 @@ static struct {
     int32_t          map_error;
     lc_sysret        enter_result;   /* what each enter gives, but -1 for its to_submit */
     bool             consume;        /* an enter takes every SQE offered */
+    uint32_t         deferred;       /* work it holds for an enter, a completion each */
+    uint32_t         runs;           /* how much of that an enter runs */
 
     /* What it saw */
     uint32_t setup_entries, setup_flags, setup_cq_entries;
@@ -202,8 +204,30 @@ static void fake_close(int32_t fd) {
     fake.closed_fd = fd;
 }
 
-/* An enter: it takes what it is offered, when it is told to, and gives
- * what it is told to, or the count it was offered */
+static void fake_post(uint32_t count, uint64_t tag);
+
+/* Work for an enter, which the kernel says it holds with
+ * IORING_SQ_TASKRUN in the submission queue's flags, as Linux does */
+static void fake_defer(uint32_t count) {
+    fake.deferred += count;
+    __atomic_fetch_or(fake_field(fake.report.sq_off.flags), LIO_IORING_SQ_TASKRUN, __ATOMIC_RELEASE);
+}
+
+/* An enter's run of that work: fake.runs of it at most, as a kernel that
+ * runs a part of it in each enter, each posting a completion, and the
+ * flag set again while some is left */
+static void fake_run_deferred(void) {
+    uint32_t *flags = fake_field(fake.report.sq_off.flags);
+    __atomic_fetch_and(flags, ~LIO_IORING_SQ_TASKRUN, __ATOMIC_RELEASE);
+    uint32_t ran = fake.deferred < fake.runs ? fake.deferred : fake.runs;
+    fake.deferred -= ran;
+    if (ran > 0) fake_post(ran, 1000);
+    if (fake.deferred > 0) __atomic_fetch_or(flags, LIO_IORING_SQ_TASKRUN, __ATOMIC_RELEASE);
+}
+
+/* An enter: it takes what it is offered, when it is told to, runs some of
+ * the work it holds, and gives what it is told to, or the count it was
+ * offered */
 static lc_sysret fake_enter(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
     (void)fd;
     if (fake.enters < 8) {
@@ -216,6 +240,8 @@ static lc_sysret fake_enter(int32_t fd, uint32_t to_submit, uint32_t min_complet
         uint32_t *head = fake_field(fake.report.sq_off.head);
         __atomic_store_n(head, *head + to_submit, __ATOMIC_RELEASE);
     }
+    if (fake.enter_result != -1 && fake.enter_result != -LC_ERR_INTR) return fake.enter_result;
+    if (flags & LIO_IORING_ENTER_GETEVENTS) fake_run_deferred();
     return fake.enter_result != -1 ? fake.enter_result : (lc_sysret)to_submit;
 }
 
@@ -260,7 +286,8 @@ static void test_ring_is_set_up_as_reported(void) {
     lio_ring ring;
     fake_ring(&ring);
     const uint32_t flags = LIO_IORING_SETUP_SINGLE_ISSUER | LIO_IORING_SETUP_DEFER_TASKRUN |
-                           LIO_IORING_SETUP_SUBMIT_ALL | LIO_IORING_SETUP_CQSIZE | LIO_IORING_SETUP_R_DISABLED;
+                           LIO_IORING_SETUP_TASKRUN_FLAG | LIO_IORING_SETUP_SUBMIT_ALL |
+                           LIO_IORING_SETUP_CQSIZE | LIO_IORING_SETUP_R_DISABLED;
     TEST_ASSERT_EQ(fake.setup_flags, flags);
     TEST_ASSERT_EQ(fake.setup_entries, (uint32_t)SQ);
     TEST_ASSERT_EQ(fake.setup_cq_entries, (uint32_t)CQ);
@@ -327,6 +354,8 @@ static void cqes_unaligned(lio_uring_params *p)     { p->cq_off.cqes += 4; p->sq
 static void array_in_the_cqes(lio_uring_params *p)  { p->sq_off.array = p->cq_off.cqes + 1024; }
 static void array_far_off(lio_uring_params *p)      { p->sq_off.array = 0xFFFFF000; }
 static void cqes_far_off(lio_uring_params *p)       { p->cq_off.cqes = 0x80000000; }
+static void sq_flags_far_off(lio_uring_params *p)  { p->sq_off.flags = 0xFFFFFFF0; }
+static void sq_flags_in_the_cqes(lio_uring_params *p) { p->sq_off.flags = p->cq_off.cqes + 16; }
 static void header_too_large(lio_uring_params *p) {
     p->cq_off.cqes = LIO_RING_HEADER_MAX + 64;
     p->sq_off.array = p->cq_off.cqes + CQ * 16 + LIO_RING_ALIGN_MAX;
@@ -352,6 +381,8 @@ static const bad_case bad_cases[] = {
     { "the SQ array inside the completions", array_in_the_cqes, WRONG_NONE },
     { "the SQ array 4 GiB off", array_far_off, WRONG_NONE },
     { "the completions 2 GiB off", cqes_far_off, WRONG_NONE },
+    { "the SQ flags 4 GiB off", sq_flags_far_off, WRONG_NONE },
+    { "the SQ flags inside the completions", sq_flags_in_the_cqes, WRONG_NONE },
     { "a header larger than a page", header_too_large, WRONG_NONE },
     { "the SQ mask written wrong", NULL, WRONG_SQ_MASK },
     { "the SQ entries written wrong", NULL, WRONG_SQ_ENTRIES },
@@ -686,6 +717,59 @@ static void test_ring_submits_without_waiting(void) {
     TEST_ASSERT_EQ(fake.enter_args[1][2], LIO_IORING_ENTER_GETEVENTS);
 }
 
+/* ===== The kernel's work that waits for an enter =====
+ *
+ * The ring says when the kernel holds work for an enter, and runs it with
+ * enters that submit nothing and wait for nothing, until none is left: on
+ * a kernel that runs all of it in one enter, one; on kernels that run 20,
+ * or 1, of it in each, as many as that takes, up to the most it is given.
+ * An enter interrupted by a signal goes on; one that fails otherwise ends
+ * the runs. */
+static void test_ring_runs_the_work_an_enter_left(void) {
+    fake_reset();
+    lio_ring ring;
+    fake_ring(&ring);
+    TEST_ASSERT(!lio_ring_deferred(&ring));
+    TEST_ASSERT(lio_ring_run_deferred(&ring, 16));
+    TEST_ASSERT_EQ(fake.enters, 0);   /* none held: no enter */
+
+    const uint32_t runs[] = { 1000, 20, 1 };
+    const int32_t enters[] = { 1, 3, 16 };
+    for (size_t i = 0; i < 3; i++) {
+        fake_reset();
+        fake.runs = runs[i];
+        fake_ring(&ring);
+        fake_defer(50);
+        TEST_ASSERT(lio_ring_deferred(&ring));
+        TEST_ASSERT_EQ(lio_ring_ready(&ring), 0u);
+        bool none_left = lio_ring_run_deferred(&ring, 16);
+        TEST_ASSERT_EQ(fake.enters, enters[i]);
+        TEST_ASSERT_EQ(ring.enters, (uint64_t)enters[i]);
+        TEST_ASSERT_EQ(fake.enter_args[0][0], 0u);   /* submits nothing */
+        TEST_ASSERT_EQ(fake.enter_args[0][1], 0u);   /* and waits for nothing */
+        TEST_ASSERT_EQ(fake.enter_args[0][2], LIO_IORING_ENTER_GETEVENTS);
+        TEST_ASSERT_EQ(none_left, runs[i] > 1);
+        TEST_ASSERT_EQ(lio_ring_deferred(&ring), runs[i] == 1);
+        TEST_ASSERT_EQ(lio_ring_ready(&ring), runs[i] == 1 ? 16u : 50u);
+    }
+
+    fake_reset();
+    fake.runs = 20;
+    fake.enter_result = -LC_ERR_INTR;
+    fake_ring(&ring);
+    fake_defer(50);
+    TEST_ASSERT(lio_ring_run_deferred(&ring, 16));
+    TEST_ASSERT_EQ(fake.enters, 3);
+
+    fake_reset();
+    fake.runs = 20;
+    fake.enter_result = -LC_ERR_BADF;
+    fake_ring(&ring);
+    fake_defer(50);
+    TEST_ASSERT(!lio_ring_run_deferred(&ring, 16));
+    TEST_ASSERT_EQ(fake.enters, 1);
+}
+
 /* ===== On Linux ===== */
 
 static bool have_ring;   /* io_uring with the flags of Linux 6.1 */
@@ -745,6 +829,37 @@ static void test_ring_on_linux_reads_a_pipe_and_times_out(void) {
     TEST_ASSERT_EQ(got[0].user_data, 42u);
     TEST_ASSERT_EQ(got[0].res, -LC_ERR_TIME);
     TEST_ASSERT_EQ(ring.in_flight, 0u);
+    lc_kernel_close_file(pipe[0]);
+    lc_kernel_close_file(pipe[1]);
+    lio_ring_close(&ring);
+}
+
+/* The kernel says, with IORING_SQ_TASKRUN, while it holds the work of a
+ * read whose bytes have come, which only an enter runs: the read's
+ * completion is in the queue once an enter has run it, and not before,
+ * and then the flag is clear. */
+static void test_ring_on_linux_says_when_it_holds_work(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    lio_ring ring;
+    linux_ring(&ring);
+    int32_t pipe[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(pipe, O_CLOEXEC), 0);
+    char buf[16];
+    lc_bytes_fill(buf, 0, sizeof buf);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, pipe[0], (uint64_t)(uintptr_t)buf, sizeof buf, 0, 43));
+    TEST_REQUIRE_EQ(lio_ring_submit(&ring), (lc_sysret)1);
+    TEST_ASSERT(!lio_ring_deferred(&ring));   /* nothing has come */
+    TEST_REQUIRE_EQ(lc_kernel_write_bytes(pipe[1], "work", 4), 4);
+    for (int i = 0; i < 1000 && !lio_ring_deferred(&ring); i++) lc_time_sleep_milliseconds(1);
+    TEST_ASSERT(lio_ring_deferred(&ring));
+    TEST_ASSERT_EQ(lio_ring_ready(&ring), 0u);
+    TEST_ASSERT(lio_ring_run_deferred(&ring, 4));
+    TEST_ASSERT(!lio_ring_deferred(&ring));
+    lio_uring_cqe got[1];
+    TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 1), 1u);
+    TEST_ASSERT_EQ(got[0].user_data, 43u);
+    TEST_ASSERT_EQ(got[0].res, 4);
+    TEST_ASSERT(lc_string_equal(buf, 4, "work", 4));
     lc_kernel_close_file(pipe[0]);
     lc_kernel_close_file(pipe[1]);
     lio_ring_close(&ring);
@@ -855,7 +970,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ring_counts_no_completion_it_did_not_ask_for);
     TEST_RUN(test_ring_enters_once_to_submit_and_wait);
     TEST_RUN(test_ring_submits_without_waiting);
+    TEST_RUN(test_ring_runs_the_work_an_enter_left);
     TEST_RUN(test_ring_on_linux_reads_a_pipe_and_times_out);
+    TEST_RUN(test_ring_on_linux_says_when_it_holds_work);
     TEST_RUN(test_ring_on_linux_takes_enters_of_its_issuer_only);
     TEST_RUN(test_ring_on_linux_reaches_no_child);
 #ifdef LC_FAULTINJECT

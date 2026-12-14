@@ -86,8 +86,8 @@ const lio_ring_kernel lio_ring_linux = {
 
 /* The flags the ring is set up with: ring.h says why each */
 #define LIO_RING_FLAGS (LIO_IORING_SETUP_SINGLE_ISSUER | LIO_IORING_SETUP_DEFER_TASKRUN | \
-                        LIO_IORING_SETUP_SUBMIT_ALL | LIO_IORING_SETUP_CQSIZE |              \
-                        LIO_IORING_SETUP_R_DISABLED)
+                        LIO_IORING_SETUP_TASKRUN_FLAG | LIO_IORING_SETUP_SUBMIT_ALL |        \
+                        LIO_IORING_SETUP_CQSIZE | LIO_IORING_SETUP_R_DISABLED)
 
 /* The features it needs: one mapping for both queues, which is the only
  * one it maps, and no completion dropped */
@@ -127,6 +127,7 @@ static bool lio_layout_fits(const lio_uring_params *params, uint32_t sq_entries,
     const uint64_t scalars[] = {
         params->sq_off.head, params->sq_off.tail, params->sq_off.ring_mask, params->sq_off.ring_entries,
         params->cq_off.head, params->cq_off.tail, params->cq_off.ring_mask, params->cq_off.ring_entries,
+        params->sq_off.flags,
     };
     const size_t count = sizeof scalars / sizeof scalars[0];
     for (size_t i = 0; i < count; i++) {
@@ -194,6 +195,7 @@ int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t s
     uint8_t *base = queues.value;
     ring->sq_head    = (const uint32_t *)(base + params.sq_off.head);
     ring->sq_tail    = (uint32_t *)(base + params.sq_off.tail);
+    ring->sq_flags   = (const uint32_t *)(base + params.sq_off.flags);
     ring->sq_array   = (uint32_t *)(base + params.sq_off.array);
     ring->sqes       = sqes.value;
     ring->sq_entries = sq_entries;
@@ -331,4 +333,21 @@ uint32_t lio_ring_reap(lio_ring *ring, lio_uring_cqe *out, uint32_t max) {
      * sends it, is reaped as any is, and counts against nothing. */
     ring->in_flight = ring->in_flight > count ? ring->in_flight - count : 0;
     return count;
+}
+
+/* ========================================================================
+ * The kernel's work that waits for an enter
+ * ======================================================================== */
+
+bool lio_ring_deferred(const lio_ring *ring) {
+    return (lio_load_acquire(ring->sq_flags) & LIO_IORING_SQ_TASKRUN) != 0;
+}
+
+bool lio_ring_run_deferred(lio_ring *ring, uint32_t most) {
+    for (uint32_t i = 0; i < most && lio_ring_deferred(ring); i++) {
+        ring->enters++;
+        lc_sysret got = ring->kernel->enter(ring->fd, 0, 0, LIO_IORING_ENTER_GETEVENTS);
+        if (got < 0 && got != -LC_ERR_INTR) break;
+    }
+    return !lio_ring_deferred(ring);
 }

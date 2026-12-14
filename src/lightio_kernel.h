@@ -106,14 +106,21 @@ typedef struct {
 /* The flags of io_uring_setup the ring is set up with: the completion
  * queue's size given (Linux 5.5); the ring disabled until
  * IORING_REGISTER_ENABLE_RINGS (5.10); every SQE an enter offers
- * submitted, even after one that fails (5.18); one task the only one that
- * may submit (6.0); and completions run only by that task, in an enter
- * that waits for them (6.1). */
+ * submitted, even after one that fails (5.18); the kernel's work for the
+ * ring that waits for an enter told in the flags of the submission queue
+ * (5.19); one task the only one that may submit (6.0); and completions run
+ * only by that task, in an enter that waits for them (6.1). */
 #define LIO_IORING_SETUP_CQSIZE         (1U << 3)
 #define LIO_IORING_SETUP_R_DISABLED     (1U << 6)
 #define LIO_IORING_SETUP_SUBMIT_ALL     (1U << 7)
+#define LIO_IORING_SETUP_TASKRUN_FLAG   (1U << 9)
 #define LIO_IORING_SETUP_SINGLE_ISSUER  (1U << 12)
 #define LIO_IORING_SETUP_DEFER_TASKRUN  (1U << 13)
+
+/* The flag of the submission queue's flags, at sq_off.flags, that the
+ * kernel sets, on a ring set up with IORING_SETUP_TASKRUN_FLAG, while it
+ * holds work of the ring's that only an enter runs */
+#define LIO_IORING_SQ_TASKRUN           (1U << 2)
 
 /* The features the ring needs of io_uring_setup: the submission and the
  * completion queues in one mapping (Linux 5.4), and no completion dropped

@@ -42,12 +42,14 @@ SAME_VALUE(LIO_IORING_OP_READ, IORING_OP_READ)
 SAME_VALUE(LIO_IORING_OP_SEND, IORING_OP_SEND)
 SAME_VALUE(LIO_IORING_OP_RECV, IORING_OP_RECV)
 
-/* io_uring_setup's flags and features, the mmap offsets, io_uring_enter's
- * flag and io_uring_register's opcode (an enum), of the ring src/ring.c
- * sets up */
+/* io_uring_setup's flags and features, the flag of the submission queue's
+ * flags the ring reads, the mmap offsets, io_uring_enter's flag and
+ * io_uring_register's opcode (an enum), of the ring src/ring.c sets up */
 SAME_VALUE(LIO_IORING_SETUP_CQSIZE, IORING_SETUP_CQSIZE)
 SAME_VALUE(LIO_IORING_SETUP_R_DISABLED, IORING_SETUP_R_DISABLED)
 SAME_VALUE(LIO_IORING_SETUP_SUBMIT_ALL, IORING_SETUP_SUBMIT_ALL)
+SAME_VALUE(LIO_IORING_SETUP_TASKRUN_FLAG, IORING_SETUP_TASKRUN_FLAG)
+SAME_VALUE(LIO_IORING_SQ_TASKRUN, IORING_SQ_TASKRUN)
 SAME_VALUE(LIO_IORING_SETUP_SINGLE_ISSUER, IORING_SETUP_SINGLE_ISSUER)
 SAME_VALUE(LIO_IORING_SETUP_DEFER_TASKRUN, IORING_SETUP_DEFER_TASKRUN)
 SAME_VALUE(LIO_IORING_FEAT_SINGLE_MMAP, IORING_FEAT_SINGLE_MMAP)

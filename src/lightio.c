@@ -103,6 +103,12 @@ _Static_assert(LIO_MAX_SLOTS <= (1 << LIO_SLOT_BITS), "a slot's index must fit i
 #define LIO_IDLE_GRACE_MS 100
 #define LIO_IDLE_SWEEP    32
 
+/* The most enters a pass makes, beyond its own, to run the kernel's work
+ * for the ring's requests that an enter left, before it acts on a deadline
+ * (lio_settle). Each runs some of it, and a pass that finds work still left
+ * after them acts on no deadline: the next pass runs more. */
+#define LIO_SETTLE_ENTERS 16
+
 /* The longest a drain, a run's end's or the teardown's, waits for what it
  * cancelled to complete. A cancel completes at once, and so does what it
  * cancels, unless the kernel is in the middle of running it; this bounds a
@@ -848,6 +854,20 @@ static void lio_tick_arm(lio_loop *loop, int64_t now) {
     }
 }
 
+/* Whether loop->seen, a time read before the enters made since, is
+ * settled: whether the kernel holds none of its work for the ring's
+ * requests that those enters left. When it holds some, and a deadline is
+ * at or before seen, which this pass would act on once seen is settled,
+ * the pass runs that work, with enters that submit nothing and wait for
+ * nothing, until none is left, LIO_SETTLE_ENTERS at most. Without such a
+ * deadline it makes none, and the next pass's enter runs more of it: so a
+ * pass enters once, unless a deadline is due. */
+static bool lio_settle(lio_loop *loop) {
+    if (!lio_ring_deferred(&loop->ring)) return true;
+    if (loop->timed.head < 0 || loop->slots[loop->timed.head].deadline > loop->seen) return false;
+    return lio_ring_run_deferred(&loop->ring, LIO_SETTLE_ENTERS);
+}
+
 /* The idle limit's part of a pass, after its handlers have run and before
  * it waits. With a read or send waiting under a limit, it reads the
  * monotonic clock, once: each wait that began in this pass gets its
@@ -869,11 +889,15 @@ static void lio_tick_arm(lio_loop *loop, int64_t now) {
  * and an enter submits before it runs that work: a cancel staged as soon
  * as the deadline passed would go to the kernel ahead of the work for the
  * bytes that came while the loop's thread was busy in a handler, and cut a
- * wait that the peer had ended. Past settled, an enter has run that work,
- * so a wait that the peer ended by then has its completion, and the cancel
- * finds it done. The cost is a pass: the one that sees the deadline pass,
- * whose wait the tick, armed for a deadline already past, ends at once,
- * and the next, which acts. */
+ * wait that the peer had ended. So a time is settled only once an enter
+ * has been made after it and the kernel holds none of that work any more,
+ * as it says (lio_settle): an enter of Linux 6.1 to 6.12 runs all the work
+ * that was there as it began, but a later kernel's may run a part, and
+ * leave the rest for the next enter. Past settled, the work for what came
+ * before it has run, so a wait that the peer ended by then has its
+ * completion, and the cancel finds it done. The cost is a pass: the one
+ * that sees the deadline pass, whose wait the tick, armed for a deadline
+ * already past, ends at once, and the next, which acts. */
 static int32_t lio_idle_pass(lio_loop *loop) {
     if (loop->fresh.head < 0 && loop->timed.head < 0) return 0;
     int64_t limit_ms = atomic_load_explicit(&loop->idle_ms, memory_order_relaxed);
@@ -886,7 +910,7 @@ static int32_t lio_idle_pass(lio_loop *loop) {
         lc_sysret read = lc_kernel_get_clock(LC_CLOCK_MONOTONIC, &clock);
         if (read < 0) return (int32_t)-read;
         now = clock.seconds * 1000000000 + clock.nanoseconds;
-        if (loop->ring.enters != loop->seen_enters) loop->settled = loop->seen;
+        if (loop->ring.enters != loop->seen_enters && lio_settle(loop)) loop->settled = loop->seen;
         loop->seen = now;
         loop->seen_enters = loop->ring.enters;
     }

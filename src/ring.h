@@ -16,6 +16,12 @@
  *     and then runs that work: a cancel it submits finds a request whose
  *     bytes came since the last enter still waiting, which the idle limit
  *     allows for (lio_idle_pass in src/lightio.c);
+ *   - IORING_SETUP_TASKRUN_FLAG, so that the kernel says, with
+ *     IORING_SQ_TASKRUN in the submission queue's flags, while it holds
+ *     such work that an enter has not run yet (lio_ring_deferred). An
+ *     enter need not run all of it: Linux 6.1 to 6.12 run, in one enter,
+ *     all that was there as the enter began, and later kernels may run a
+ *     part, and leave the rest for the next enter;
  *   - IORING_SETUP_SUBMIT_ALL, so that an enter submits every SQE it is
  *     offered, an SQE that fails giving its error in its completion;
  *   - IORING_SETUP_CQSIZE, so that the completion queue is as large as the
@@ -23,7 +29,7 @@
  *   - IORING_SETUP_R_DISABLED, so that it is no thread's until
  *     lio_ring_enable: the loop is made on one thread and run on another,
  *     and the thread that runs it enables the ring, and so is its issuer.
- * All five are in Linux 6.1. Neither SQPOLL nor IOPOLL is: the loop's own
+ * All six are in Linux 6.1. Neither SQPOLL nor IOPOLL is: the loop's own
  * thread submits, in its enters.
  *
  * Bounds. What the kernel reports at set-up, the sizes of the queues, the
@@ -95,13 +101,14 @@ typedef struct {
     int32_t  issuer;         /* the thread that enabled it, as gettid gives it */
 
     /* The submission queue: the kernel's head, which it writes; the tail,
-     * which the ring publishes; the array of SQE indexes, which maps each
-     * entry to the SQE of the same index; and the SQEs. staged is the
-     * ring's own tail, up to which it has written SQEs, published the one
-     * it last stored to the shared tail, and head the kernel's head as the
-     * ring last read it. */
+     * which the ring publishes; the kernel's flags, which it writes; the
+     * array of SQE indexes, which maps each entry to the SQE of the same
+     * index; and the SQEs. staged is the ring's own tail, up to which it
+     * has written SQEs, published the one it last stored to the shared
+     * tail, and head the kernel's head as the ring last read it. */
     const uint32_t *sq_head;
     uint32_t      *sq_tail;
+    const uint32_t *sq_flags;
     uint32_t      *sq_array;
     lio_uring_sqe *sqes;
     uint32_t       sq_entries, sq_mask;
@@ -195,6 +202,22 @@ uint32_t lio_ring_ready(lio_ring *ring);
 /* Copy up to max of the completions waiting into out, oldest first, and
  * give their entries back to the kernel: their count. */
 uint32_t lio_ring_reap(lio_ring *ring, lio_uring_cqe *out, uint32_t max);
+
+/* Whether the kernel holds work of the ring's that only an enter runs,
+ * and that none has run yet: the work for its requests, as a receive's
+ * once the peer's bytes have come, which completes it. The kernel sets
+ * IORING_SQ_TASKRUN as such work comes, clears it as an enter runs the
+ * work, and sets it again when the enter leaves some. While it is clear,
+ * every completion that such work would post is in the completion queue
+ * already. */
+bool lio_ring_deferred(const lio_ring *ring);
+
+/* Run the work that lio_ring_deferred says the kernel holds: enters that
+ * submit nothing and wait for nothing, until the kernel says that none is
+ * left, as one enter may run a part of it only, and `most` at most.
+ * Whether none is left. An enter that fails with an error but EINTR ends
+ * the runs. */
+bool lio_ring_run_deferred(lio_ring *ring, uint32_t most);
 
 /* lightio.c's, for its tests: a loop as lio_loop_create_ex makes one, on
  * kernel, and the counts of its run's passes, of its ring's enters and of
