@@ -129,6 +129,7 @@ static struct {
     int32_t  buffered[READERS + 1];  /* bytes come with no receive to take them */
     uint32_t taken;                  /* of arrivals */
     int64_t  posted;
+    bool     enabled;                /* the ring, by IORING_REGISTER_ENABLE_RINGS */
 
     /* From the test's thread */
     _Atomic(int32_t)  connections;   /* how many it may accept */
@@ -309,6 +310,7 @@ static lc_sysret fake_setup(uint32_t entries, lio_uring_params *params) {
     uint32_t flags = params->flags;
     *params = fake.report;
     params->flags = flags;
+    fake.enabled = false;
     return FAKE_FD;
 }
 
@@ -330,11 +332,16 @@ static lc_sysret fake_enter(int32_t fd, uint32_t to_submit, uint32_t min_complet
     return (lc_sysret)to_submit;
 }
 
+/* io_uring_register, as Linux answers it on a ring restricted as the
+ * loop's is: each call is taken while the ring is disabled; once it is
+ * enabled, the enable, which the restrictions allow, is refused with
+ * -EBADFD, and every other call with -EACCES. */
 static lc_sysret fake_register(int32_t fd, uint32_t opcode, void *arg, uint32_t nr_args) {
     (void)fd;
-    (void)opcode;
     (void)arg;
     (void)nr_args;
+    if (fake.enabled) return opcode == LIO_IORING_REGISTER_ENABLE_RINGS ? -LC_ERR_BADFD : -LC_ERR_ACCES;
+    if (opcode == LIO_IORING_REGISTER_ENABLE_RINGS) fake.enabled = true;
     return 0;
 }
 

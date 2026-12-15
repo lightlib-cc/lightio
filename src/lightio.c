@@ -367,9 +367,10 @@ static void set_current_loop(lio_loop *loop) {
 
 /* The opcodes the loop submits, and the calls that submit each: its ring
  * allows these, and no other, nor any SQE flag, which the loop sets none
- * of, nor any io_uring_register call once enabled, which it makes none of
- * (lio_ring_setup). Each request goes through lio_stage, which stops the
- * program at any other opcode, a defect of the loop's.
+ * of, nor, once enabled, any io_uring_register call but the enable, which
+ * the kernel then refuses (lio_ring_setup, lio_ring_enable). Each request
+ * goes through lio_stage, which stops the program at any other opcode, a
+ * defect of the loop's.
  *
  *   IORING_OP_ACCEPT        the accept of each connection on the listener
  *                           of lio_tcp_serve (submit_accept)
@@ -1369,10 +1370,12 @@ static void lio_unpark(lio_loop *loop) {
  * on another thread, of another id or one the ring refuses with EEXIST,
  * sets up a ring of its own, restricted as the first was, and enables it,
  * as the run before drained the last one; so does a run in a child of
- * fork, whose copy of the ring is its parent's. 0, or
- * the errno that ends the run before its first pass: the set-up's or the
- * enable's, or EEXIST when the last run could not drain its ring, which is
- * then not given up. */
+ * fork, whose copy of the ring is its parent's. 0, or the errno that ends
+ * the run before its first pass: the set-up's or the enable's, the latter
+ * LC_ERR_OPNOTSUPP, with the ring closed, where the kernel does not refuse
+ * a register call the restrictions do not allow once the ring is enabled;
+ * or EEXIST when the last run could not drain its ring, which is then not
+ * given up. */
 static int32_t lio_ring_take(lio_loop *loop) {
     lio_ring *ring = &loop->ring;
     if (ring->fd >= 0 && ring->pid == lc_kernel_get_process_id()) {

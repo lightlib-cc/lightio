@@ -164,12 +164,19 @@ static void lio_ring_reset(lio_ring *ring, const lio_ring_kernel *kernel) {
 }
 
 /* Restrict the ring of fd, not yet enabled, to the opcodes of `ops`: one
- * restriction for each, and one that allows no SQE flag, which the kernel
+ * restriction for each; one that allows no SQE flag, which the kernel
  * would allow none of without it too, written out so that the call says
- * all that the ring may do. None allows an io_uring_register call, so
- * once the ring is enabled the kernel takes none. 0, or the errno. */
+ * all that the ring may do; and one that allows one io_uring_register
+ * call, IORING_REGISTER_ENABLE_RINGS. Up to Linux 6.12, the kernel takes
+ * no register call but those allowed once a ring with any restriction is
+ * enabled; Linux 7.0 was seen to do so only for a ring that allows at
+ * least one, and to take every call on a ring that allows none. The
+ * enable is the one call that can do nothing once the ring is enabled: the
+ * kernel refuses it then with -EBADFD, so that under either rule no call
+ * can change the enabled ring. lio_ring_enable checks that the kernel
+ * holds to it. 0, or the errno. */
 static int32_t lio_ring_restrict(const lio_ring_kernel *kernel, int32_t fd, uint64_t ops) {
-    lio_uring_restriction allowed[65];
+    lio_uring_restriction allowed[66];
     uint32_t count = 0;
     lc_bytes_fill(allowed, 0, sizeof allowed);
     for (uint32_t op = 0; op < 64; op++) {
@@ -180,6 +187,9 @@ static int32_t lio_ring_restrict(const lio_ring_kernel *kernel, int32_t fd, uint
     }
     allowed[count].opcode = LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED;
     allowed[count].value = 0;
+    count++;
+    allowed[count].opcode = LIO_IORING_RESTRICTION_REGISTER_OP;
+    allowed[count].value = LIO_IORING_REGISTER_ENABLE_RINGS;
     count++;
     lc_sysret got = kernel->register_ring(fd, LIO_IORING_REGISTER_RESTRICTIONS, allowed, count);
     /* EINVAL is restrictions, or an opcode, the kernel does not know */
@@ -262,6 +272,21 @@ int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t s
 int32_t lio_ring_enable(lio_ring *ring) {
     lc_sysret got = ring->kernel->register_ring(ring->fd, LIO_IORING_REGISTER_ENABLE_RINGS, NULL, 0);
     if (got < 0) return (int32_t)-got;
+    /* Whether the kernel holds the enabled ring to its restrictions: a
+     * register call they do not allow, of this thread, which is now the
+     * ring's issuer, so that SINGLE_ISSUER's EEXIST does not come first,
+     * must be refused with EACCES. The call is a probe of the opcodes the
+     * kernel knows, which reads nothing of the ring and changes nothing of
+     * it, and writes only at its arg: with no arg, a kernel that ran it
+     * would refuse it with EINVAL before reading or writing anything. Any
+     * answer but EACCES, a refusal for another reason or the call taken,
+     * says that some register call could change the ring: it is closed,
+     * as one whose restrictions were refused is, and there is no ring. */
+    lc_sysret check = ring->kernel->register_ring(ring->fd, LIO_IORING_REGISTER_PROBE, NULL, 0);
+    if (check != -LC_ERR_ACCES) {
+        lio_ring_close(ring);
+        return LC_ERR_OPNOTSUPP;
+    }
     ring->enabled = true;
     ring->issuer = lc_kernel_get_thread_id();
     return 0;

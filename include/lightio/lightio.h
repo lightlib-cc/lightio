@@ -70,13 +70,18 @@ typedef void (*lio_handler)(lio_stream *stream);
  * restricted (IORING_REGISTER_RESTRICTIONS) to the operations the loop
  * submits: an accept, a receive, a send, a read of the loop's eventfd, a
  * timeout and a cancel. The kernel refuses any other, and any request
- * with an SQE flag, and once the ring is enabled every io_uring_register
- * call, so that a defect that wrote a request of another kind into the
- * ring could not open a file or connect a socket through it, which a
- * seccomp filter, which sees only io_uring_enter, would not see. The
- * restrictions cannot be widened, and a ring the loop makes again, for a
- * run on another thread or in a child of fork, has them too. Where the
- * kernel will not take them, no ring is made, and no loop.
+ * with an SQE flag, so that a defect that wrote a request of another kind
+ * into the ring could not open a file or connect a socket through it,
+ * which a seccomp filter, which sees only io_uring_enter, would not see.
+ * Once the ring is enabled, as the loop's run takes it, no
+ * io_uring_register call can change it: the restrictions allow only the
+ * enable, which the kernel refuses an enabled ring. They cannot be
+ * widened, and a ring the loop makes again, for a run on another thread or
+ * in a child of fork, has them too. Where the kernel will not take them,
+ * no ring is made, and no loop. A run checks, as it enables the ring, that
+ * the kernel refuses a register call they do not allow, with one that
+ * could change nothing; where it does not, the ring is closed, and the run
+ * returns at once with LC_ERR_OPNOTSUPP.
  *
  * lightio takes one of the LC_TLS_MAX_KEYS keys of <lightc/thread.h>, for
  * each thread's current loop, which the first create of the process makes:
@@ -156,7 +161,9 @@ void lio_loop_destroy(lio_loop *loop);
  * and returns at once, with the errno lio_loop_error gives, when it
  * cannot: an errno of the ring's set-up, as lio_loop_create_ex lists them,
  * or LC_ERR_EXIST when the last run left requests in flight on the old
- * one.
+ * one. Any run, the first too, returns at once with LC_ERR_OPNOTSUPP when
+ * the kernel does not hold the ring it enables to its restrictions, as
+ * lio_loop_create says.
  *
  * A loop runs once at a time. A run of a loop whose run, of this or of
  * lio_loop_run_threaded, is going, from one of its handlers or from

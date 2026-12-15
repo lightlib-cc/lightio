@@ -138,16 +138,26 @@ typedef struct {
 
 /* io_uring_register's opcodes, an enum of <linux/io_uring.h>: the
  * restrictions of a ring set up disabled, which allow it what it may do
- * once enabled (Linux 5.10); and the enable (5.10). */
+ * once enabled (Linux 5.10); the enable (5.10); and the probe of the
+ * opcodes the kernel knows (5.6), which writes struct io_uring_probe at
+ * its arg, and which the ring makes once enabled, with no arg, to see
+ * that the kernel refuses it (src/ring.c). */
+#define LIO_IORING_REGISTER_PROBE        8
 #define LIO_IORING_REGISTER_RESTRICTIONS 11
 #define LIO_IORING_REGISTER_ENABLE_RINGS 12
 
 /* struct io_uring_restriction, 16 bytes, an array of which
  * IORING_REGISTER_RESTRICTIONS takes: what each allows, its opcode, an
- * SQE opcode, or the SQE flags allowed, as its value, its union's member
- * sqe_op or sqe_flags. A ring with restrictions allows no other opcode,
- * no flag but those, and, once enabled, no io_uring_register call but
- * those of IORING_RESTRICTION_REGISTER_OP, which the ring has none of. */
+ * io_uring_register opcode, an SQE opcode, or the SQE flags allowed, as
+ * its value, its union's member register_op, sqe_op or sqe_flags. A ring
+ * with restrictions allows no other SQE opcode and no flag but those.
+ * Once it is enabled, it allows no io_uring_register call but those of
+ * its IORING_RESTRICTION_REGISTER_OP entries: up to Linux 6.12 any
+ * restriction makes it so, while Linux 7.0 was seen to make it so only
+ * for a ring with at least one such entry. The ring has one, for
+ * IORING_REGISTER_ENABLE_RINGS, which the kernel refuses an enabled ring
+ * with -EBADFD, so that once enabled no call can change it. */
+#define LIO_IORING_RESTRICTION_REGISTER_OP       0
 #define LIO_IORING_RESTRICTION_SQE_OP            1
 #define LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED 2
 
@@ -161,10 +171,9 @@ typedef struct {
 /* --- io_uring: what only the tests use ---
  *
  * The SQE flags, IOSQE_*, none of which the ring sets or allows, which
- * the tests submit to see each refused; and the probe of the opcodes the
- * kernel knows (Linux 5.6), IORING_REGISTER_PROBE, which writes struct
- * io_uring_probe, here without its array of ops, whose last_op is the
- * last opcode the kernel knows. */
+ * the tests submit to see each refused; and struct io_uring_probe, which
+ * IORING_REGISTER_PROBE writes, here without its array of ops, whose
+ * last_op is the last opcode the kernel knows. */
 #define LIO_IOSQE_FIXED_FILE        (1U << 0)
 #define LIO_IOSQE_IO_DRAIN          (1U << 1)
 #define LIO_IOSQE_IO_LINK           (1U << 2)
@@ -172,8 +181,6 @@ typedef struct {
 #define LIO_IOSQE_ASYNC             (1U << 4)
 #define LIO_IOSQE_BUFFER_SELECT     (1U << 5)
 #define LIO_IOSQE_CQE_SKIP_SUCCESS  (1U << 6)
-
-#define LIO_IORING_REGISTER_PROBE   8
 
 typedef struct {
     uint8_t  last_op;

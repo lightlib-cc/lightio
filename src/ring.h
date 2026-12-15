@@ -35,13 +35,19 @@
  * Restrictions. Before it is enabled, the ring is restricted, with
  * IORING_REGISTER_RESTRICTIONS (Linux 5.10), to the opcodes its set-up is
  * given, the loop's own (lio_loop_ops in src/lightio.c): any other SQE
- * completes with -EACCES, as does an SQE with any flag (IOSQE_*), and once
- * it is enabled no io_uring_register call is taken, -EACCES too. The
- * kernel takes restrictions once, on a ring not yet enabled, so they
- * cannot be widened later. A seccomp filter sees io_uring_enter, not the
- * requests inside the ring: the restrictions are what holds the ring to
- * what the loop does. A ring whose restrictions the kernel refuses is not
- * kept: there is no ring without them.
+ * completes with -EACCES, as does an SQE with any flag (IOSQE_*). Once it
+ * is enabled, the one io_uring_register call they allow is
+ * IORING_REGISTER_ENABLE_RINGS, which the kernel refuses an enabled ring
+ * with -EBADFD, and every other is refused with -EACCES, so that no call
+ * can change it: the entry that allows the enable is what makes a kernel
+ * refuse the rest where it restricts register calls only for a ring that
+ * allows some, as Linux 7.0 was seen to. The kernel takes restrictions
+ * once, on a ring not yet enabled, so they cannot be widened later. A
+ * seccomp filter sees io_uring_enter, not the requests inside the ring:
+ * the restrictions are what holds the ring to what the loop does. A ring
+ * whose restrictions the kernel refuses is not kept, nor one on which the
+ * kernel, once it is enabled, does not refuse a register call they do not
+ * allow (lio_ring_enable): there is no ring without them.
  *
  * Bounds. What the kernel reports at set-up, the sizes of the queues, the
  * features, and where each field of the queues is in their mapping, is
@@ -160,10 +166,11 @@ typedef struct {
 
 /* Set up a ring of sq_entries SQEs and cq_entries completions, each a
  * power of two, the second no smaller than the first, on kernel, disabled,
- * and restricted to the opcodes of `ops`, with no SQE flag and no
- * io_uring_register call once enabled. 0, or the errno: io_uring_setup's,
- * such as LC_ERR_NOSYS, LC_ERR_PERM or LC_ERR_MFILE; io_uring_register's
- * for the restrictions, such as LC_ERR_NOMEM; mmap's or madvise's; or
+ * and restricted to the opcodes of `ops`, with no SQE flag and, once
+ * enabled, no io_uring_register call but the enable, which the kernel then
+ * refuses. 0, or the errno: io_uring_setup's, such as LC_ERR_NOSYS,
+ * LC_ERR_PERM or LC_ERR_MFILE; io_uring_register's for the restrictions,
+ * such as LC_ERR_NOMEM; mmap's or madvise's; or
  * LC_ERR_OPNOTSUPP for a kernel that lacks a flag or a feature the ring
  * needs, as io_uring_setup refuses a flag it does not know, and
  * io_uring_register restrictions or an opcode it does not know, with
@@ -173,11 +180,18 @@ int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t s
                        uint32_t cq_entries, uint64_t ops);
 
 /* Enable the ring, set up disabled, from the thread that is to be its
- * issuer: the only one whose enters it then takes. 0, or the errno of
- * io_uring_register. The issuer's thread id is kept in ring->issuer: a
- * thread of another id is not the issuer, while one of the same id may be
- * a later thread that took the id of an issuer that has exited, which
- * only lio_ring_probe tells. */
+ * issuer: the only one whose enters it then takes. Then make one
+ * io_uring_register call the restrictions do not allow, which changes
+ * nothing even where it runs, an IORING_REGISTER_PROBE with no arg, and
+ * require the kernel to refuse it with -EACCES. 0; or the errno of the
+ * enable, with the ring left as it was; or LC_ERR_OPNOTSUPP when the
+ * kernel answers the probe anything else, with the ring closed as
+ * lio_ring_close closes it, as for a kernel that refuses the
+ * restrictions. One system call more than the enable, once for each ring.
+ * The issuer's thread id is kept in ring->issuer: a thread of another id
+ * is not the issuer, while one of the same id may be a later thread that
+ * took the id of an issuer that has exited, which only lio_ring_probe
+ * tells. */
 int32_t lio_ring_enable(lio_ring *ring);
 
 /* An enter that submits nothing and waits for nothing, which the ring

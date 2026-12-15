@@ -18,16 +18,22 @@
  *     head, and a submission queue head that passes the tail the ring
  *     published, or moves back. Each is a death test; the indexes at the
  *     bound, and across the wrap of 2^32, are taken.
+ *   - Once enabled, the ring takes no io_uring_register call that could
+ *     change it, under either rule by which a kernel holds an enabled
+ *     ring's register calls to its restrictions, Linux 6.12's or 7.0's;
+ *     and on a kernel that holds it to neither, the enable fails closed,
+ *     and no loop runs.
  *   - The ring stages nothing past the completion queue's room, and enters
  *     the kernel once a pass, to submit and wait together, and not at all
  *     when completions wait.
  *
  * The last tests run the ring on Linux, as lio_ring_linux calls it: it
  * reads a pipe and times out; it takes enters of its issuer only, the
- * thread that enabled it; a child of fork has none of its mappings; and,
- * in the faultinject build, a mapping that cannot be made MADV_DONTFORK is
- * not kept. Those need io_uring with the flags of Linux 6.1, and skip
- * where it is not there, as under qemu-user.
+ * thread that enabled it; a child of fork has none of its mappings; it
+ * refuses every opcode, SQE flag and register call its restrictions do not
+ * allow; and, in the faultinject build, a mapping that cannot be made
+ * MADV_DONTFORK is not kept. Those need io_uring with the flags of Linux
+ * 6.1, and skip where it is not there, as under qemu-user.
  */
 
 #include "test.h"
@@ -47,6 +53,8 @@
 #define CQ       4096
 #define FAKE_FD  999              /* the fd the test's kernel gives: none of the process's */
 #define RESTRICTIONS_MAX 80       /* more than a ring of 64 opcodes registers */
+#define REGISTERS_SEEN   16       /* the register calls whose opcode the test's kernel keeps */
+#define FAKE_REGISTER_LAST 31     /* the register calls it knows, as Linux 6.12 */
 
 /* ===== A kernel of the test's own ===== */
 
@@ -67,9 +75,23 @@ typedef enum {
     WRONG_CQ_TAIL,      /* a completion queue that holds completions already */
 } fake_wrong;
 
+/* Which of an enabled ring's io_uring_register calls it refuses, with
+ * -EACCES: those its restrictions do not allow, on a ring with any
+ * restriction, as Linux 6.12 does; the same, but only on a ring whose
+ * restrictions have an IORING_RESTRICTION_REGISTER_OP entry, as Linux 7.0
+ * was seen to do; or none. */
+typedef enum {
+    RULE_ANY_RESTRICTION,
+    RULE_REGISTER_OP,
+    RULE_NONE,
+} fake_rule;
+
 static struct {
     lio_uring_params report;    /* what io_uring_setup reports */
     lc_sysret        setup_result;   /* an error, or 0 for FAKE_FD */
+    fake_rule        rule;
+    bool             check_answered; /* IORING_REGISTER_PROBE answered with check_answer */
+    lc_sysret        check_answer;
     fake_wrong       wrong;
     uint32_t         first_index;    /* each queue's head and tail at set-up */
     int32_t          map_fails;      /* the map that fails, 1 or 2, and with what */
@@ -91,7 +113,7 @@ static struct {
     int32_t  enters;
     uint32_t enter_args[8][3];       /* to_submit, min_complete, flags, of the first eight */
     int32_t  registers;
-    uint32_t register_opcodes[8];    /* of the first eight */
+    uint32_t register_opcodes[REGISTERS_SEEN];   /* of the first ones */
     uint8_t  sqe_flags_taken;        /* of every SQE it took, with consume */
 
     /* The restrictions registered last, what registering them gives, and
@@ -100,6 +122,14 @@ static struct {
     uint32_t              restriction_count;
     lc_sysret             restrict_result;
     int32_t               maps_at_restrict;
+
+    /* The ring set up last: whether its restrictions were taken, the
+     * register calls they allow and their entries that allow one, and
+     * whether it is enabled */
+    bool     restricted;
+    uint64_t register_ops;
+    uint32_t register_op_entries;
+    bool     enabled;
 } fake;
 
 /* Where Linux 6.12 on x86_64 puts each field of the queues of a ring of
@@ -137,6 +167,7 @@ static lio_uring_params linux_report(void) {
 static void fake_reset(void) {
     lc_bytes_fill(&fake, 0, sizeof fake);
     fake.report = linux_report();
+    fake.rule = RULE_REGISTER_OP;
     fake.enter_result = -1;
     fake.closed_fd = -1;
 }
@@ -154,6 +185,10 @@ static lc_sysret fake_setup(uint32_t entries, lio_uring_params *params) {
     uint32_t flags = params->flags;
     *params = fake.report;
     params->flags = flags;
+    fake.restricted = false;   /* a new ring */
+    fake.register_ops = 0;
+    fake.register_op_entries = 0;
+    fake.enabled = false;
     return FAKE_FD;
 }
 
@@ -260,25 +295,73 @@ static lc_sysret fake_enter(int32_t fd, uint32_t to_submit, uint32_t min_complet
     return fake.enter_result != -1 ? fake.enter_result : (lc_sysret)to_submit;
 }
 
-static lc_sysret fake_register(int32_t fd, uint32_t opcode, void *arg, uint32_t nr_args) {
-    (void)fd;
-    if (fake.registers < 8) fake.register_opcodes[fake.registers] = opcode;
-    fake.registers++;
-    if (opcode != LIO_IORING_REGISTER_RESTRICTIONS) return 0;
+/* Restrictions registered: kept, for the test to read, and, unless it is
+ * told to refuse them, taken for the ring, with the register calls they
+ * allow */
+static lc_sysret fake_restrict(const lio_uring_restriction *arg, uint32_t nr_args) {
     uint32_t count = nr_args < RESTRICTIONS_MAX ? nr_args : RESTRICTIONS_MAX;
     lc_bytes_copy(fake.restrictions, arg, count * sizeof(lio_uring_restriction));
     fake.restriction_count = nr_args;
     fake.maps_at_restrict = fake.maps;
-    return fake.restrict_result;
+    if (fake.restrict_result != 0) return fake.restrict_result;
+    for (uint32_t i = 0; i < count; i++) {
+        if (arg[i].opcode != LIO_IORING_RESTRICTION_REGISTER_OP) continue;
+        if (arg[i].value < 64) fake.register_ops |= LIO_RING_OP(arg[i].value);
+        fake.register_op_entries++;
+    }
+    fake.restricted = true;
+    return 0;
 }
 
-/* What the restrictions registered last allow: the opcodes, in *ops, and
- * the SQE flags, in *flags. False if they are anything else, as a
- * restriction that allows an io_uring_register call, one of an opcode past
- * 63, or flags allowed twice. */
-static bool fake_restrictions(uint64_t *ops, uint32_t *flags) {
+/* Whether the ring's restrictions hold its register calls once it is
+ * enabled, by the kernel's rule */
+static bool fake_holds_register_calls(void) {
+    switch (fake.rule) {
+    case RULE_ANY_RESTRICTION: return fake.restricted;
+    case RULE_REGISTER_OP:     return fake.restricted && fake.register_op_entries > 0;
+    case RULE_NONE:            return false;
+    }
+    return false;
+}
+
+/* io_uring_register, as Linux 6.12 answers each call the ring makes or
+ * the tests try, but for the rule of fake.rule: one it does not know is
+ * refused with -EINVAL; on an enabled ring that its restrictions hold, one
+ * they do not allow with -EACCES; restrictions are taken once, on a ring
+ * not yet enabled, and the enable once; a probe with no arg is refused
+ * with -EINVAL; and any other call is taken, as if it changed the ring. */
+static lc_sysret fake_register(int32_t fd, uint32_t opcode, void *arg, uint32_t nr_args) {
+    (void)fd;
+    if (fake.registers < REGISTERS_SEEN) fake.register_opcodes[fake.registers] = opcode;
+    fake.registers++;
+    if (opcode == LIO_IORING_REGISTER_PROBE && fake.check_answered) return fake.check_answer;
+    if (opcode >= FAKE_REGISTER_LAST) return -LC_ERR_INVAL;
+    if (fake.enabled && fake_holds_register_calls() && !(fake.register_ops & LIO_RING_OP(opcode)))
+        return -LC_ERR_ACCES;
+    switch (opcode) {
+    case LIO_IORING_REGISTER_RESTRICTIONS:
+        if (fake.enabled) return -LC_ERR_BADFD;
+        if (fake.restricted) return -LC_ERR_BUSY;
+        return fake_restrict(arg, nr_args);
+    case LIO_IORING_REGISTER_ENABLE_RINGS:
+        if (fake.enabled) return -LC_ERR_BADFD;
+        fake.enabled = true;
+        return 0;
+    case LIO_IORING_REGISTER_PROBE:
+        return arg == NULL ? -LC_ERR_INVAL : 0;
+    default:
+        return 0;
+    }
+}
+
+/* What the restrictions registered last allow: the opcodes, in *ops, the
+ * SQE flags, in *flags, and the io_uring_register calls, in
+ * *register_ops. False if they are anything else, as one of an opcode
+ * past 63, or flags allowed twice. */
+static bool fake_restrictions(uint64_t *ops, uint32_t *flags, uint64_t *register_ops) {
     *ops = 0;
     *flags = 0;
+    *register_ops = 0;
     int32_t flag_entries = 0;
     for (uint32_t i = 0; i < fake.restriction_count && i < RESTRICTIONS_MAX; i++) {
         const lio_uring_restriction *r = &fake.restrictions[i];
@@ -288,12 +371,17 @@ static bool fake_restrictions(uint64_t *ops, uint32_t *flags) {
         } else if (r->opcode == LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED) {
             *flags = r->value;
             flag_entries++;
+        } else if (r->opcode == LIO_IORING_RESTRICTION_REGISTER_OP && r->value < 64) {
+            *register_ops |= LIO_RING_OP(r->value);
         } else {
             return false;
         }
     }
     return fake.restriction_count > 0 && fake.restriction_count <= RESTRICTIONS_MAX && flag_entries == 1;
 }
+
+/* The one register call the ring's restrictions allow */
+#define ENABLE_ONLY LIO_RING_OP(LIO_IORING_REGISTER_ENABLE_RINGS)
 
 static const lio_ring_kernel fake_kernel = {
     .setup         = fake_setup,
@@ -346,22 +434,26 @@ static void test_ring_is_set_up_as_reported(void) {
     TEST_ASSERT_EQ(not_identity, 0);   /* each entry names the SQE of its index */
 
     /* Restricted, before anything was mapped, to the loop's opcodes, with
-     * no SQE flag and no io_uring_register call */
+     * no SQE flag, and no io_uring_register call but the enable */
     TEST_ASSERT_EQ(fake.registers, 1);
     TEST_ASSERT_EQ(fake.register_opcodes[0], (uint32_t)LIO_IORING_REGISTER_RESTRICTIONS);
     TEST_ASSERT_EQ(fake.maps_at_restrict, 0);
-    uint64_t ops = 0;
+    uint64_t ops = 0, register_ops = 0;
     uint32_t sqe_flags = 1;
-    TEST_ASSERT(fake_restrictions(&ops, &sqe_flags));
+    TEST_ASSERT(fake_restrictions(&ops, &sqe_flags, &register_ops));
     TEST_ASSERT_EQ(ops, lio_loop_ops);
     TEST_ASSERT_EQ(sqe_flags, 0u);
-    TEST_ASSERT_EQ(fake.restriction_count, (uint32_t)__builtin_popcountll(lio_loop_ops) + 1);
+    TEST_ASSERT_EQ(register_ops, ENABLE_ONLY);
+    TEST_ASSERT_EQ(fake.restriction_count, (uint32_t)__builtin_popcountll(lio_loop_ops) + 2);
 
+    /* Enabled, and then the check that the kernel refuses a register call
+     * the restrictions do not allow, a probe with no arg */
     TEST_ASSERT_EQ(lio_ring_enable(&ring), 0);
     TEST_ASSERT(ring.enabled);
     TEST_ASSERT_EQ(ring.issuer, lc_kernel_get_thread_id());
-    TEST_ASSERT_EQ(fake.registers, 2);
+    TEST_ASSERT_EQ(fake.registers, 3);
     TEST_ASSERT_EQ(fake.register_opcodes[1], (uint32_t)LIO_IORING_REGISTER_ENABLE_RINGS);
+    TEST_ASSERT_EQ(fake.register_opcodes[2], (uint32_t)LIO_IORING_REGISTER_PROBE);
 
     lio_ring_close(&ring);
     TEST_ASSERT_EQ(fake.closes, 1);
@@ -580,14 +672,18 @@ static void test_ring_without_its_restrictions_there_is_no_ring(void) {
 }
 
 /* Whether the register calls from the `first`th on are the restrictions
- * of the loop's opcodes, with no SQE flag, then the enable, and no other */
+ * of the loop's opcodes, with no SQE flag and no register call but the
+ * enable, then the enable, then the check that the kernel refuses a probe,
+ * and no other */
 static bool restricted_then_enabled(int32_t first) {
-    uint64_t ops = 0;
+    uint64_t ops = 0, register_ops = 0;
     uint32_t sqe_flags = 1;
-    return fake.registers == first + 2 && first + 1 < 8 &&
+    return fake.registers == first + 3 && first + 2 < REGISTERS_SEEN &&
            fake.register_opcodes[first] == LIO_IORING_REGISTER_RESTRICTIONS &&
            fake.register_opcodes[first + 1] == LIO_IORING_REGISTER_ENABLE_RINGS &&
-           fake_restrictions(&ops, &sqe_flags) && ops == lio_loop_ops && sqe_flags == 0;
+           fake.register_opcodes[first + 2] == LIO_IORING_REGISTER_PROBE &&
+           fake_restrictions(&ops, &sqe_flags, &register_ops) && ops == lio_loop_ops && sqe_flags == 0 &&
+           register_ops == ENABLE_ONLY;
 }
 
 static int32_t run_the_loop(void *loop) {
@@ -608,20 +704,22 @@ static void test_ring_a_ring_made_again_is_restricted_too(void) {
     TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
     lc_thread_join(&thread);
     TEST_ASSERT(restricted_then_enabled(0));   /* and enabled by the first run */
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
 
     /* A run on another thread: a ring of its own */
     fake.restriction_count = 0;
     TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
     lc_thread_join(&thread);
     TEST_ASSERT_EQ(fake.setups, 2);
-    TEST_ASSERT(restricted_then_enabled(2));
+    TEST_ASSERT(restricted_then_enabled(3));
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
 
     /* A run in a child of fork: a ring of the child's */
     fake.restriction_count = 0;
     lc_sysret pid = lc_kernel_fork();
     if (pid == 0) {
         lio_loop_run(loop);
-        lc_kernel_exit(fake.setups == 3 && restricted_then_enabled(4) ? 0 : 10);
+        lc_kernel_exit(fake.setups == 3 && restricted_then_enabled(6) && lio_loop_error(loop) == 0 ? 0 : 10);
     }
     TEST_REQUIRE(pid > 0);
     int32_t status = -1;
@@ -629,6 +727,221 @@ static void test_ring_a_ring_made_again_is_restricted_too(void) {
     TEST_ASSERT_EQ(status & 0x7f, 0);
     TEST_ASSERT_EQ((status >> 8) & 0xff, 0);
     lio_loop_destroy(loop);
+}
+
+/* ===== Register calls once the ring is enabled =====
+ *
+ * The kernel holds an enabled ring's io_uring_register calls to its
+ * restrictions by one of two rules: up to Linux 6.12, any restriction
+ * makes it refuse every call they do not allow; Linux 7.0 was seen to do
+ * so only for a ring whose restrictions allow at least one call, with an
+ * IORING_RESTRICTION_REGISTER_OP entry. The ring's allow the enable, which
+ * the kernel refuses an enabled ring with -EBADFD, so that under either
+ * rule no call can change it: each other is refused with -EACCES.
+ *
+ * Under a kernel that holds the ring to neither, or that answers the
+ * check, a probe with no arg, anything but -EACCES, the enable fails
+ * closed: LC_ERR_OPNOTSUPP, as for restrictions the kernel refuses, with
+ * nothing left mapped, the fd closed once and no ring; and a loop on such
+ * a kernel does not run, with its first ring, one made again for a run on
+ * another thread, or one made in a child of fork. */
+
+static const char *rule_name(fake_rule rule) {
+    switch (rule) {
+    case RULE_ANY_RESTRICTION: return "Linux 6.12's rule";
+    case RULE_REGISTER_OP:     return "Linux 7.0's rule";
+    case RULE_NONE:            return "no rule";
+    }
+    return "?";
+}
+
+static void test_ring_once_enabled_takes_no_register_call_under_either_rule(void) {
+    const fake_rule rules[] = { RULE_ANY_RESTRICTION, RULE_REGISTER_OP };
+    for (size_t r = 0; r < sizeof rules / sizeof rules[0]; r++) {
+        fake_reset();
+        fake.rule = rules[r];
+        lio_ring ring;
+        fake_ring(&ring);
+        int32_t enabled = lio_ring_enable(&ring);
+        if (enabled != 0) {
+            say("  under ");
+            say(rule_name(rules[r]));
+            say(", the enable gave ");
+            lc_print_signed(TEST_FD, enabled);
+            say("\n");
+        }
+        TEST_ASSERT_EQ(enabled, 0);
+        TEST_ASSERT(ring.enabled);
+        TEST_ASSERT_EQ(ring.fd, FAKE_FD);
+        TEST_ASSERT_EQ(fake.closes, 0);
+
+        /* Every call the kernel knows: the enable refused as on an enabled
+         * ring, each other as one the restrictions do not allow */
+        int32_t taken = 0;
+        for (uint32_t op = 0; op < FAKE_REGISTER_LAST; op++) {
+            lc_sysret got = fake_kernel.register_ring(FAKE_FD, op, NULL, 0);
+            lc_sysret due = op == LIO_IORING_REGISTER_ENABLE_RINGS ? -LC_ERR_BADFD : -LC_ERR_ACCES;
+            if (got == due) continue;
+            taken++;
+            say("  under ");
+            say(rule_name(rules[r]));
+            say(", io_uring_register ");
+            lc_print_unsigned(TEST_FD, op);
+            say(" gave ");
+            lc_print_signed(TEST_FD, got);
+            say("\n");
+        }
+        TEST_ASSERT_EQ(taken, 0);
+        lio_ring_close(&ring);
+    }
+}
+
+/* A kernel's rule, and what it answers the check, a probe with no arg,
+ * when it is told to answer it otherwise than its rule has it */
+typedef struct {
+    fake_rule rule;
+    bool      answered;
+    lc_sysret answer;
+} check_case;
+
+/* Each such kernel's answer but -EACCES makes the enable close the ring,
+ * once, and give LC_ERR_OPNOTSUPP */
+static void test_ring_on_a_kernel_that_takes_register_calls_there_is_no_ring(void) {
+    const check_case cases[] = {
+        { RULE_NONE, false, 0 },                     /* refused for its arg: -EINVAL */
+        { RULE_NONE, true, 0 },                      /* taken */
+        { RULE_NONE, true, 1 },
+        { RULE_NONE, true, -LC_ERR_EXIST },          /* as from a thread not the issuer */
+        { RULE_NONE, true, -LC_ERR_PERM },
+        { RULE_NONE, true, -LC_ERR_BADFD },
+        { RULE_ANY_RESTRICTION, true, -LC_ERR_INVAL },
+        { RULE_REGISTER_OP, true, -LC_ERR_INVAL },
+    };
+    int32_t wrong = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        fake_reset();
+        fake.rule = cases[i].rule;
+        fake.check_answered = cases[i].answered;
+        fake.check_answer = cases[i].answer;
+        lio_ring ring;
+        fake_ring(&ring);
+        int32_t got = lio_ring_enable(&ring);
+        bool closed = got == LC_ERR_OPNOTSUPP && fake.registers == 3 &&
+                      fake.register_opcodes[1] == LIO_IORING_REGISTER_ENABLE_RINGS &&
+                      fake.register_opcodes[2] == LIO_IORING_REGISTER_PROBE && fake.maps == 2 &&
+                      fake.unmaps == 2 && fake.unmapped[0] == fake.mapped[1] &&
+                      fake.unmapped[1] == fake.mapped[0] && fake.closes == 1 && fake.closed_fd == FAKE_FD &&
+                      ring.fd == -1 && !ring.enabled;
+        lio_ring_close(&ring);   /* a second close does nothing */
+        closed = closed && fake.closes == 1 && fake.unmaps == 2;
+        if (!closed) {
+            wrong++;
+            say("  kept, or not closed as it should be: under ");
+            say(rule_name(cases[i].rule));
+            say(", the check answered ");
+            if (cases[i].answered) lc_print_signed(TEST_FD, cases[i].answer);
+            else say("as the rule has it");
+            say(": the enable gave ");
+            lc_print_signed(TEST_FD, got);
+            say(", fd closed ");
+            lc_print_signed(TEST_FD, fake.closes);
+            say(" times, ");
+            lc_print_signed(TEST_FD, fake.maps);
+            say(" mapped, ");
+            lc_print_signed(TEST_FD, fake.unmaps);
+            say(" unmapped\n");
+        }
+    }
+    TEST_ASSERT_EQ(wrong, 0);
+
+    /* And a kernel that refuses it with -EACCES, whatever its rule, keeps
+     * the ring */
+    fake_reset();
+    fake.rule = RULE_NONE;
+    fake.check_answered = true;
+    fake.check_answer = -LC_ERR_ACCES;
+    lio_ring ring;
+    fake_ring(&ring);
+    TEST_ASSERT_EQ(lio_ring_enable(&ring), 0);
+    TEST_ASSERT_EQ(ring.fd, FAKE_FD);
+    TEST_ASSERT_EQ(fake.closes, 0);
+    lio_ring_close(&ring);
+}
+
+/* A run whose ring the kernel does not hold: it returns at once, with
+ * LC_ERR_OPNOTSUPP, having made no pass and no enter, and leaves the loop
+ * no ring, its own closed, with nothing mapped */
+static bool ran_without_a_ring(lio_loop *loop, uint64_t passes, int32_t enters) {
+    return lio_loop_error(loop) == LC_ERR_OPNOTSUPP && lio_loop_ring(loop)->fd == -1 &&
+           lio_loop_counts_of(loop).passes == passes && fake.enters == enters;
+}
+
+static void test_ring_no_loop_runs_on_a_kernel_that_takes_register_calls(void) {
+    int32_t before = open_fds();
+    fake_reset();
+    fake.rule = RULE_NONE;
+    lc_result_ptr made = lio_loop_create_on(&fake_kernel);
+    TEST_REQUIRE_PTR_OK(made);   /* made disabled: no register call is checked yet */
+    lio_loop *loop = made.value;
+
+    /* The first ring, which the first run enables */
+    lc_thread thread;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
+    lc_thread_join(&thread);
+    TEST_ASSERT(ran_without_a_ring(loop, 0, 0));
+    TEST_ASSERT_EQ(fake.setups, 1);
+    TEST_ASSERT_EQ(fake.closes, 1);
+    TEST_ASSERT_EQ(fake.unmaps, fake.maps);
+
+    /* A ring made again for a run on another thread: the loop has a ring,
+     * enabled by a run on a kernel that holds it, and the next run, on
+     * another thread, is on one that does not */
+    fake.rule = RULE_REGISTER_OP;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
+    lc_thread_join(&thread);
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
+    TEST_ASSERT_EQ(lio_loop_ring(loop)->fd, FAKE_FD);
+    TEST_ASSERT_EQ(fake.setups, 2);
+    uint64_t passes = lio_loop_counts_of(loop).passes;
+    int32_t enters = fake.enters;
+    fake.rule = RULE_NONE;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
+    lc_thread_join(&thread);
+    TEST_ASSERT(ran_without_a_ring(loop, passes, enters));
+    TEST_ASSERT_EQ(fake.setups, 3);
+    TEST_ASSERT_EQ(fake.closes, 3);   /* the old ring, and the new one */
+    TEST_ASSERT_EQ(fake.unmaps, fake.maps);
+
+    /* A ring made in a child of fork: the parent's ring is held, and the
+     * child's kernel does not hold the child's */
+    fake.rule = RULE_REGISTER_OP;
+    TEST_REQUIRE_OK(lc_thread_create(&thread, run_the_loop, loop));
+    lc_thread_join(&thread);
+    TEST_ASSERT_EQ(lio_loop_error(loop), 0);
+    TEST_ASSERT_EQ(lio_loop_ring(loop)->fd, FAKE_FD);
+    passes = lio_loop_counts_of(loop).passes;
+    enters = fake.enters;
+    int32_t closes = fake.closes, maps = fake.maps;
+    fake.rule = RULE_NONE;
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        lio_loop_run(loop);
+        /* The copy of the parent's ring closed, its mappings the parent's,
+         * and the child's own closed and unmapped */
+        bool closed = fake.setups == 5 && fake.closes == closes + 2 && fake.maps == maps + 2 &&
+                      fake.unmaps == maps;
+        lc_kernel_exit(ran_without_a_ring(loop, passes, enters) && closed ? 0 : 10);
+    }
+    TEST_REQUIRE(pid > 0);
+    int32_t status = -1;
+    (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    TEST_ASSERT_EQ(status & 0x7f, 0);
+    TEST_ASSERT_EQ((status >> 8) & 0xff, 0);
+
+    lio_loop_destroy(loop);
+    TEST_ASSERT_EQ(fake.closes, closes + 1);
+    TEST_ASSERT_EQ(fake.unmaps, fake.maps);
+    TEST_ASSERT_EQ(open_fds(), before);
 }
 
 /* ===== The indexes the kernel writes ===== */
@@ -1072,11 +1385,14 @@ static void test_ring_on_linux_reaches_no_child(void) {
  * on no fd or no time, or cancelling nothing, never with -EACCES. Each SQE
  * flag is refused, -EACCES, on an opcode of the loop's that takes it. Once
  * the ring is enabled, every io_uring_register call the kernel knows is
- * refused, -EACCES, and the restrictions cannot be widened, before the
- * enable or after it. A ring made again, for a run on another thread or
- * in a child of fork, refuses an opcode not on the list too. None of it
- * needs a kernel newer than 6.1: the count of opcodes is the running
- * kernel's own, which IORING_REGISTER_PROBE gives. */
+ * refused, -EACCES, but the enable, the one the restrictions allow, which
+ * the kernel refuses an enabled ring with -EBADFD; and the restrictions
+ * cannot be widened, before the enable or after it. A ring the kernel does
+ * not hold to its restrictions, as one set up without them, is closed as
+ * it is enabled, and a loop on it does not run. A ring made again, for a
+ * run on another thread or in a child of fork, refuses an opcode not on
+ * the list too. None of it needs a kernel newer than 6.1: the count of
+ * opcodes is the running kernel's own, which IORING_REGISTER_PROBE gives. */
 
 #define OP_NOP      0        /* IORING_OP_NOP, which the loop does not submit */
 #define NOT_THERE   0xC0FFEEULL   /* a tag no request has, for a cancel to find nothing */
@@ -1234,54 +1550,142 @@ static int32_t nop_on(lio_ring *ring) {
     return got[0].res;
 }
 
+/* io_uring_register's opcodes of Linux 6.1, IORING_REGISTER_LAST of its
+ * UAPI header */
+#define REGISTER_OPS_OF_6_1 26
+
+static void say_register(uint32_t op, lc_sysret got, const char *what) {
+    say("  io_uring_register ");
+    lc_print_unsigned(TEST_FD, op);
+    say(" gave ");
+    lc_print_signed(TEST_FD, got);
+    say(": ");
+    say(what);
+    say("\n");
+}
+
 static void test_ring_on_linux_takes_no_register_call_once_enabled(void) {
     if (!have_ring) TEST_SKIP(NO_RING);
     lio_ring ring;
     TEST_REQUIRE_EQ(lio_ring_setup(&ring, &lio_ring_linux, SQ, CQ, lio_loop_ops), 0);
 
-    /* Restrictions that would allow a NOP, and every SQE flag: the kernel
-     * takes a ring's restrictions once, so these are refused, before the
-     * enable with -EBUSY, and after it with -EACCES */
-    lio_uring_restriction wider[2];
+    /* Restrictions that would allow a NOP, every SQE flag, and a register
+     * call, IORING_REGISTER_PERSONALITY: the kernel takes a ring's
+     * restrictions once, so these are refused, before the enable with
+     * -EBUSY, and after it with -EACCES */
+    lio_uring_restriction wider[3];
     lc_bytes_fill(wider, 0, sizeof wider);
     wider[0].opcode = LIO_IORING_RESTRICTION_SQE_OP;
     wider[0].value = OP_NOP;
     wider[1].opcode = LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED;
     wider[1].value = 0x7f;
-    TEST_ASSERT_EQ(lio_ring_linux.register_ring(ring.fd, LIO_IORING_REGISTER_RESTRICTIONS, wider, 2),
+    wider[2].opcode = LIO_IORING_RESTRICTION_REGISTER_OP;
+    wider[2].value = 9;
+    TEST_ASSERT_EQ(lio_ring_linux.register_ring(ring.fd, LIO_IORING_REGISTER_RESTRICTIONS, wider, 3),
                    -LC_ERR_BUSY);
-    TEST_REQUIRE_EQ(lio_ring_enable(&ring), 0);
-    TEST_ASSERT_EQ(lio_ring_linux.register_ring(ring.fd, LIO_IORING_REGISTER_RESTRICTIONS, wider, 2),
-                   -LC_ERR_ACCES);
 
-    /* Every io_uring_register call, from the issuer, with nothing: each the
-     * kernel knows is refused with -EACCES, each it does not know with
-     * -EINVAL, and the first are all of 6.1's, 26 */
-    int32_t refused = 0, wrong = 0;
-    uint32_t unknown_from = 64;
+    /* Enabled by the enable alone, not by lio_ring_enable, whose check
+     * closes a ring the kernel does not hold to its restrictions: so that,
+     * on any kernel, every call below is made, and its answer told. */
+    TEST_REQUIRE_EQ(lio_ring_linux.register_ring(ring.fd, LIO_IORING_REGISTER_ENABLE_RINGS, NULL, 0), 0);
+
+    /* Every io_uring_register call, from the issuer, with nothing. The
+     * kernel refuses one it does not know with -EINVAL before it looks at
+     * the restrictions, so it knows those up to the last answered
+     * otherwise: each of them must be refused with -EACCES, but the
+     * enable, with -EBADFD, and they are all of 6.1's, 26, at least. */
+    lc_sysret got[64];
+    uint32_t known = 0;
     for (uint32_t op = 0; op < 64; op++) {
-        lc_sysret got = lio_ring_linux.register_ring(ring.fd, op, NULL, 0);
-        if (got == -LC_ERR_ACCES && unknown_from == 64) {
-            refused++;
-        } else if (got == -LC_ERR_INVAL) {
-            if (unknown_from == 64) unknown_from = op;
-        } else {
+        got[op] = lio_ring_linux.register_ring(ring.fd, op, NULL, 0);
+        if (got[op] != -LC_ERR_INVAL) known = op + 1;
+    }
+    int32_t refused = 0, taken = 0, wrong = 0;
+    for (uint32_t op = 0; op < known; op++) {
+        if (op == LIO_IORING_REGISTER_ENABLE_RINGS) {
+            if (got[op] == -LC_ERR_BADFD) continue;
             wrong++;
-            say("  io_uring_register ");
-            lc_print_unsigned(TEST_FD, op);
-            say(" gave ");
-            lc_print_signed(TEST_FD, got);
-            say("\n");
+            say_register(op, got[op], "the enable, which the restrictions allow, and the kernel is due to "
+                                      "refuse an enabled ring with -EBADFD (-77)");
+        } else if (got[op] == -LC_ERR_ACCES) {
+            refused++;
+        } else {
+            taken++;
+            say_register(op, got[op], got[op] >= 0 ? "taken, where the restrictions are due to refuse it "
+                                                     "with -EACCES (-13)"
+                                                   : "refused, but not by the restrictions, which give "
+                                                     "-EACCES (-13): taken, and refused for its arg");
         }
     }
     say("  the kernel knows ");
-    lc_print_unsigned(TEST_FD, unknown_from);
-    say(" register calls, each refused\n");
-    TEST_ASSERT_EQ(wrong, 0);
-    TEST_ASSERT(refused >= 26);
-    TEST_ASSERT_EQ((uint32_t)refused, unknown_from);
-    TEST_ASSERT_EQ(nop_on(&ring), -LC_ERR_ACCES);   /* not widened */
+    lc_print_unsigned(TEST_FD, known);
+    say(" register calls: ");
+    lc_print_signed(TEST_FD, refused);
+    say(" refused with -EACCES, and the enable answered ");
+    lc_print_signed(TEST_FD, got[LIO_IORING_REGISTER_ENABLE_RINGS]);
+    say("\n");
+    if (taken > 0)
+        say("  so this kernel does not hold an enabled ring's register calls to its restrictions, even with "
+            "an IORING_RESTRICTION_REGISTER_OP entry, and lio_ring_enable, whose probe it does not refuse "
+            "with -EACCES, gives LC_ERR_OPNOTSUPP: no loop runs on it\n");
+    TEST_ASSERT_EQ(wrong + taken, 0);
+    TEST_ASSERT(known >= REGISTER_OPS_OF_6_1);
+    TEST_ASSERT_EQ(refused + 1, (int32_t)known);
+
+    /* Not widened, by restrictions after the enable, nor for SQEs */
+    lc_sysret again = lio_ring_linux.register_ring(ring.fd, LIO_IORING_REGISTER_RESTRICTIONS, wider, 3);
+    if (again != -LC_ERR_ACCES)
+        say_register(LIO_IORING_REGISTER_RESTRICTIONS, again, "restrictions after the enable, due -EACCES (-13)");
+    TEST_ASSERT_EQ(again, -LC_ERR_ACCES);
+    TEST_ASSERT_EQ(nop_on(&ring), -LC_ERR_ACCES);
     lio_ring_close(&ring);
+
+    /* And the ring's own enable, with its check, keeps a ring so held */
+    TEST_REQUIRE_EQ(lio_ring_setup(&ring, &lio_ring_linux, SQ, CQ, lio_loop_ops), 0);
+    TEST_ASSERT_EQ(lio_ring_enable(&ring), 0);
+    TEST_ASSERT(ring.fd >= 0);
+    lio_ring_close(&ring);
+}
+
+/* The kernel's calls, but that restrictions are not registered, only said
+ * to be: a ring set up on them is not restricted, and its kernel takes
+ * every register call once it is enabled */
+static lc_sysret register_but_not_restrict(int32_t fd, uint32_t opcode, void *arg, uint32_t nr_args) {
+    if (opcode == LIO_IORING_REGISTER_RESTRICTIONS) return 0;
+    return lio_ring_linux.register_ring(fd, opcode, arg, nr_args);
+}
+
+static lio_ring_kernel unrestricted_kernel;
+
+/* Such a ring is closed as it is enabled, the enable giving
+ * LC_ERR_OPNOTSUPP, with nothing left mapped or open; and a loop made on
+ * such a kernel does not run: its run returns at once, with
+ * LC_ERR_OPNOTSUPP, and leaves it no ring. */
+static void test_ring_on_linux_a_ring_without_its_restrictions_is_closed_as_enabled(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    unrestricted_kernel = lio_ring_linux;
+    unrestricted_kernel.register_ring = register_but_not_restrict;
+    int32_t mappings = ring_mappings(), fds = open_fds();
+    TEST_REQUIRE(mappings >= 0);
+
+    lio_ring ring;
+    TEST_REQUIRE_EQ(lio_ring_setup(&ring, &unrestricted_kernel, SQ, CQ, lio_loop_ops), 0);
+    TEST_ASSERT_EQ(ring_mappings(), mappings + 2);
+    TEST_ASSERT_EQ(lio_ring_enable(&ring), LC_ERR_OPNOTSUPP);
+    TEST_ASSERT_EQ(ring.fd, -1);
+    TEST_ASSERT(!ring.enabled);
+    TEST_ASSERT_EQ(ring_mappings(), mappings);
+    TEST_ASSERT_EQ(open_fds(), fds);
+
+    lc_result_ptr made = lio_loop_create_on(&unrestricted_kernel);
+    TEST_REQUIRE_PTR_OK(made);
+    lio_loop *loop = made.value;
+    lio_loop_run(loop);
+    TEST_ASSERT_EQ(lio_loop_error(loop), LC_ERR_OPNOTSUPP);
+    TEST_ASSERT_EQ(lio_loop_ring(loop)->fd, -1);
+    TEST_ASSERT_EQ(ring_mappings(), mappings);
+    lio_loop_destroy(loop);
+    TEST_ASSERT_EQ(open_fds(), fds);
 }
 
 /* A run on another thread, and one in a child of fork, each with a ring
@@ -1364,6 +1768,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ring_a_loop_on_a_report_that_does_not_fit);
     TEST_RUN(test_ring_without_its_restrictions_there_is_no_ring);
     TEST_RUN(test_ring_a_ring_made_again_is_restricted_too);
+    TEST_RUN(test_ring_once_enabled_takes_no_register_call_under_either_rule);
+    TEST_RUN(test_ring_on_a_kernel_that_takes_register_calls_there_is_no_ring);
+    TEST_RUN(test_ring_no_loop_runs_on_a_kernel_that_takes_register_calls);
     TEST_RUN(test_ring_completions_up_to_the_queues_entries);
     TEST_RUN(test_ring_a_cq_tail_past_the_entries_stops_the_program);
     TEST_RUN(test_ring_a_cq_tail_behind_the_head_stops_the_program);
@@ -1383,6 +1790,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ring_on_linux_refuses_every_opcode_not_on_its_list);
     TEST_RUN(test_ring_on_linux_refuses_every_sqe_flag);
     TEST_RUN(test_ring_on_linux_takes_no_register_call_once_enabled);
+    TEST_RUN(test_ring_on_linux_a_ring_without_its_restrictions_is_closed_as_enabled);
     TEST_RUN(test_ring_on_linux_a_ring_made_again_is_restricted_too);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_ring_on_linux_keeps_no_mapping_a_child_would_get);
