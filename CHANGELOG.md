@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.1.1
+
+Each loop runs on an io_uring ring of lightio's own, where 0.1.0 ran it on lightc's `lc_async`. The ring enters the kernel once a pass, checks what the kernel reports of it before using any of it, and is restricted to the six operations the loop submits: the kernel refuses a request of any other kind, and, once the loop runs, any call that would change the ring. Its ABI is 0.1.0's, as no declaration, struct or macro of the headers changes, and its tag stays `lio_abi_0_1`. It needs Linux 6.1 or newer, and builds against lightc v0.2.2, as 0.1.0 does.
+
+### Upgrading from 0.1.0: allow io_uring_register, and read lio_loop_error after a run
+
+- A seccomp filter must allow `io_uring_register`: the loop calls it as `lio_loop_create_ex` restricts its ring, and as each run enables the ring. Where the filter refuses it, `lio_loop_create_ex` fails, and `lio_loop_create` returns NULL.
+
+- A run can return at once, before its first pass, with the reason in `lio_loop_error`: `LC_ERR_OPNOTSUPP` where the kernel does not hold the enabled ring to its restrictions; and, for a run on another thread than the first run's, or in a child of fork, which makes the loop a ring of its own, an errno of that ring's set-up, or `LC_ERR_EXIST` where the last run left requests in flight on the old ring. A program tells these from a stop by `lio_loop_error`, which is 0 after a stop.
+
+### Added
+
+- The loop's ring is restricted with `IORING_REGISTER_RESTRICTIONS` before it is enabled: to the six opcodes the loop submits (accept, receive, send, read, timeout and cancel), to no SQE flag, and to one `io_uring_register` call, the enable, which the kernel refuses a ring already enabled. So once the ring is enabled no register call can change it, on kernels that hold register calls only for a ring whose restrictions allow one (Linux 7.0) as on those that hold them for any restricted ring. The kernel refuses anything else with `-EACCES`, and the restrictions cannot be widened. As a run enables its ring, it checks that the kernel refuses `IORING_REGISTER_PROBE` with no argument, a call that could change nothing, with `-EACCES`. Every ring the loop makes is restricted and checked, those made again for a run on another thread or in a child of fork included, and the loop stops the program with `lc_panic` before it would stage another opcode.
+
+### Fixed
+
+- A pass of the loop enters the kernel once, to submit and wait together, and not at all when completions are already waiting: an echo of one connection makes two enters a round trip where it made four (LIO-two-enters).
+
+### Behaviour changes
+
+- The loop runs on a ring of lightio's own, set up with `IORING_SETUP_SINGLE_ISSUER`, `DEFER_TASKRUN`, `TASKRUN_FLAG`, `SUBMIT_ALL`, `CQSIZE` and `R_DISABLED`, not on lightc's `lc_async`. `lio_loop_create_ex` gives `LC_ERR_OPNOTSUPP` on a kernel without them, and can give mmap's or madvise's errno for the ring's queues. What the kernel reports as it sets up the ring (sizes, features, and where each field of the queues lies) is checked to fit the ring's mappings before any of it is used; a ring that fails is closed, and no loop is made. The queue indexes the kernel writes are checked as they are read, and one out of bounds stops the program with `lc_panic`.
+- The ring's queues hold 512 submissions and 4,096 completions; its mappings are `MADV_DONTFORK`, so a child of fork has none of them, and its fd is close-on-exec.
+- Where the kernel will not take the ring's restrictions there is no loop: `lio_loop_create_ex` fails with `LC_ERR_OPNOTSUPP` for the kernel's EINVAL, and otherwise with `io_uring_register`'s errno, and `lio_loop_create` returns NULL; a run on another thread or in a child of fork returns that error before its first pass.
+- Where the kernel, once a ring is enabled, does not refuse a register call its restrictions do not allow, there is no loop either: the run, the first included, closes the ring and returns at once with `LC_ERR_OPNOTSUPP` in `lio_loop_error`. `lio_loop_create_ex` still succeeds there, as only a run enables the ring. Enabling a ring costs one more `io_uring_register` call.
+- A run leaves nothing in flight as it returns: it cancels the accept and each waiting `lio_read`, `lio_write` and `lio_sleep`, and reaps them within 1 s. The next run makes each request again, and a sleep waits what was left of its time; a request that completed first keeps its result, and its handler resumes at the next run.
+- The ring takes enters from one thread only, the first run's. A later run on another thread, or in a child of fork, sets up a ring of its own, and returns at once with that set-up's errno, or with `LC_ERR_EXIST` if the last run could not drain the old ring.
+- `lio_loop_destroy` after a run makes no enter on the ring. What an io_uring failure left in flight it cancels where it can; on another thread than the run's it cannot, so it shuts those sockets down and keeps their stacks.
+- A wait past the idle limit is cut within two passes of the loop, not one, and only once the kernel holds none of the ring's deferred work, on kernels that run only part of it in one enter (Linux 6.13 and later): bytes the peer sent before the loop acted on the deadline, as while a handler kept the loop's thread busy, end the wait instead of being cut (LIO-deferred-work).
+
+### Build and CI
+
+- `src/ring.c`, with its private header `src/ring.h`, in `liblightio.a`; `tests/test_ring.c`, the ring's suite, in `ninja test`: each bound of the set-up's report on both sides against a kernel of the test's own; the restrictions under Linux 7.0's rule for register calls, under the older one, and under a kernel that holds neither; and on Linux a pipe read, a timeout, enters from the issuer only, a child of fork, every opcode and SQE flag the restrictions refuse, a survey of every register call the kernel knows on an enabled ring, and in faultinject an madvise that fails.
+- Gating regress programs LIO-two-enters; LIO-deferred-work, over a kernel of the test's own that runs all, 20 or 1 of its deferred items an enter; and LIO-register-calls, over a kernel of its own that refuses every register call but the enable on an enabled ring, by Linux 7.0's rule, or holds none, where the loop must not run. The suite's `test_lightio_enters_the_kernel_once_a_pass` counts enters through the ring's seam.
+- `tests/abi_check.c` checks every value, struct and field that `src/lightio_kernel.h` gives the ring against each arch's UAPI headers.
+- xm-destroy-inflight-unmap's fault-rule test fails enters from the stop on, as a run's end now drains its ring.
+- CI prints each runner's kernel release and arch before it configures.
+
 ## 0.1.0
 
 lightio's first release: the event loop and TCP server that lightc 0.2.x carries as a module, in a library of its own, built on lightc v0.2.2's public headers alone, with the defects found in it closed. Its version is 0.1.0, and its ABI tag `lio_abi_0_1`. It needs Linux 6.1 or newer. lightc 0.3.0 removes lightc's copy, so a program moves here before it moves to that release.

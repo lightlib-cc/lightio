@@ -12,7 +12,7 @@
  */
 #define LIO_VERSION_MAJOR 0
 #define LIO_VERSION_MINOR 1
-#define LIO_VERSION_PATCH 0
+#define LIO_VERSION_PATCH 1
 
 /* The version as one integer: major * 10000 + minor * 100 + patch. */
 [[gnu::const]]
