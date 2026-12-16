@@ -43,22 +43,22 @@ lightio builds on lightc's public headers alone, and needs the coroutine context
 ```sh
 git submodule update --init
 ./configure debug          # or release (the default), tiny, ubsan, faultinject; --pie or --no-pie; ./configure clean removes build/
-ninja                      # build/liblightio.a, the suite, the regress programs, the examples and the benchmark
-ninja test                 # the ABI tag's links, the suite, the regress programs of fixed defects and lightio_test
+ninja                      # build/liblightio.a, the suites, the regress programs, the examples and the benchmark
+ninja test                 # the ABI tag's links, the suites, the regress programs of fixed defects and lightio_test
 ninja bench                # the benchmark: an echo server on lightio, and its client
 sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
 sh ci/abi-check.sh gcc aarch64-linux-gnu-gcc   # src/lightio_kernel.h against each arch's UAPI headers, and <lightio/version.h>
 ```
 
-The programs link as lightc 0.2.2 links its own: static PIEs, but in tiny, which links static executables. `faultinject` builds lightc with its system call fault injection, which three tests of the regress programs need.
+The programs link as lightc 0.2.2 links its own: static PIEs, but in tiny, which links static executables. `faultinject` builds lightc with its system call fault injection, which four tests of the regress programs and one of the ring's suite need.
 
-lightio needs io_uring, on Linux 6.1 or newer, the oldest long-term kernel still maintained. Where the kernel has none, or forbids it, as under qemu-user or a seccomp filter that refuses `io_uring_setup`, `lio_loop_create_ex` says so, and the suite and most regress programs skip every test, which lightc's runner counts as a failure.
+lightio needs io_uring, on Linux 6.1 or newer, the oldest long-term kernel still maintained. Each loop's ring is restricted, before it runs, to the operations the loop submits, with no request flag, and once it runs no io_uring_register call can change it, which each run checks the kernel holds to before its first pass: `lio_loop_create` in `<lightio/lightio.h>` lists them. Where the kernel has no io_uring, or forbids it, as under qemu-user or a seccomp filter that refuses `io_uring_setup`, `lio_loop_create_ex` says so, and the loop's suite and most regress programs skip every test, which lightc's runner counts as a failure; the ring's suite still runs its tests of the ring on a kernel of its own.
 
 A program links `liblightio.a` before `liblightc.a`, with lightc's flags, and puts lightio's `include/` before lightc's: lightc 0.2.x still has its own copy of `<lightio/lightio.h>`, and of `lightio.o` in `liblightc.a`, which 0.3.0 removes. Linked first, `liblightio.a` gives every `lio_` function, and the linker takes nothing of lightc's copy. A program compiled with lightio's headers that links it after `liblightc.a`, or not at all, fails to link: on the functions both copies define, or on the ABI tag, which only `liblightio.a` defines.
 
 `ninja bench` runs `bench/bench_echo`, an echo server on lightio and the client that loads it, on CPUs of their own, 1 for the server and 2 and 3 for the client where it may run on those: round trips per second, and the median and 99th percentile of their latency, at 1, 64 and 1,000 connections, and connections per second, each a line. Its comment says what each number measures. While it runs, its server listens on every interface, as `lio_tcp_serve` does.
 
-The programs here use helpers of the lightc tree that `configure` finds: the suite and the regress programs its `tests/test.h`, `tests/uring_fault.h` and its runner, `tests/run.sh`; `lightio_test` its `examples/checks.h`. `tests/regress/manifest` says how a fixed defect gets its regress program.
+The programs here use helpers of the lightc tree that `configure` finds: the suites and the regress programs its `tests/test.h`, `tests/uring_fault.h` and its runner, `tests/run.sh`; `lightio_test` its `examples/checks.h`. `tests/regress/manifest` says how a fixed defect gets its regress program.
 
 ## License
 

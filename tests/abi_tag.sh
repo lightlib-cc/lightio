@@ -97,9 +97,11 @@ if ! grep -Eq "undefined (reference to .|symbol: )$other('|\$)" "$work/other-hea
     fail "the link of tests/abi_tag.c built with a version.h of minor version 999 failed without naming $other"
 fi
 
-# 3. This tree's headers, against a library of minor version 999.
+# 3. This tree's headers, against a library of minor version 999, of
+# each source of the library.
 $cc -I"$work/include" $cflags -c src/lightio.c -o "$work/lightio.o"
-$ar rcs "$work/liblightio.a" "$work/lightio.o"
+$cc -I"$work/include" $cflags -c src/ring.c -o "$work/ring.o"
+$ar rcs "$work/liblightio.a" "$work/lightio.o" "$work/ring.o"
 if $cc "$work/abi_tag.o" "$work/liblightio.a" "$liblightc" $ldflags -o "$work/abi_tag-other-lib" \
         > "$work/other-lib.log" 2>&1; then
     fail "tests/abi_tag.c ($tag) linked with a liblightio.a of minor version 999"
