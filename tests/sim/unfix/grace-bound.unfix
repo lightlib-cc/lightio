@@ -1,0 +1,13 @@
+# grace-bound: A.6's rule that a wait of a cancelled task within its grace
+# runs until the earlier of its own deadline and the grace's end (design.md,
+# 3 and 6). Taken out: the grace's end does not bound it, and a cancelled
+# task's last wait runs to its own deadline, however far.
+@@ src/task.c
+<<<
+    if (t->grace_end < *deadline) {
+        *deadline = t->grace_end;
+        *by_grace = true;
+    }
+===
+    (void)deadline;   /* V.1's unfix: the grace's end bounds no wait */
+>>>

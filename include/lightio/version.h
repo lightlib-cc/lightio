@@ -96,4 +96,35 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
  * rather than its error, and refuses a count above INT32_MAX with -EINVAL */
 #define LIO_HAS_WRITE_PARTIAL    10099
 
+/* 0.2.0 */
+/* lio_run, lio_options and lio_options_default, lio_spawn,
+ * lio_spawn_sized, lio_scope and its open, cancel and close, lio_yield;
+ * lio_deadline, LIO_NO_DEADLINE, lio_now, lio_after_ms and lio_after_ns;
+ * the stack classes LIO_STACK_* and the LIO_MAX_* defaults and limits */
+#define LIO_HAS_TASKS            20099
+
+/* lio_sleep_until, and the waits of lio_run bounded by their deadlines in
+ * the kernel's wait */
+#define LIO_HAS_SLEEP_UNTIL      20099
+
+/* A.6: lio_grace; every wait of a cancelled task ended by the cancel once
+ * reaped, LC_ERR_CANCELED; the end of a run, which cancels every task and
+ * gives up those not ended within its bound, and an io_uring that fails
+ * ending the run with its errno, lio_run's .value counting the tasks given
+ * up */
+#define LIO_HAS_GRACE            20099
+
+/* lio_handle, lio_handle_result, lio_adopt, lio_release and lio_close of
+ * a handle; lio_options' max_handles, LIO_MAX_HANDLES_DEFAULT and
+ * LIO_MAX_HANDLES_LIMIT; and lio_stream_close, which 0.1.x named
+ * lio_close */
+#define LIO_HAS_HANDLES          20099
+
+/* lio_options' every cap and bound: max_connections, max_per_peer,
+ * buffers, buffer_size, kernel_workers, idle_ms, grace_ms, stop_ms and
+ * modules beside those above, with their LIO_*_DEFAULT and LIO_*_LIMIT;
+ * lio_caps and lio_caps_met, which count how often each cap was met; and
+ * a run's table of operations and ring sized from its max_tasks */
+#define LIO_HAS_LIMITS           20099
+
 #endif /* LIGHTIO_VERSION_H */

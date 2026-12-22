@@ -1754,6 +1754,156 @@ static void test_ring_on_linux_keeps_no_mapping_a_child_would_get(void) {
 
 #endif /* LC_FAULTINJECT */
 
+/* ===== lio_run's wait, bounded by its nearest deadline (A.7) =====
+ *
+ * lio_ring_wait on the test's kernel, with a wait that takes a timeout
+ * (IORING_ENTER_EXT_ARG, the seam's enter_timed), and on one without. */
+
+static struct {
+    int32_t      calls;
+    uint32_t     to_submit, min_complete, flags;
+    lio_timespec timeout;
+    lc_sysret    result;   /* what it gives, or -1 for its to_submit */
+} timed;
+
+static lc_sysret timed_enter(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+                             const lio_timespec *timeout) {
+    (void)fd;
+    timed.calls++;
+    timed.to_submit = to_submit;
+    timed.min_complete = min_complete;
+    timed.flags = flags;
+    timed.timeout = *timeout;
+    if (fake.consume) {
+        uint32_t *head = fake_field(fake.report.sq_off.head);
+        __atomic_store_n(head, *head + to_submit, __ATOMIC_RELEASE);
+    }
+    return timed.result != -1 ? timed.result : (lc_sysret)to_submit;
+}
+
+static const lio_ring_kernel timed_kernel = {
+    .setup         = fake_setup,
+    .enter         = fake_enter,
+    .register_ring = fake_register,
+    .map           = fake_map,
+    .unmap         = fake_unmap,
+    .close         = fake_close,
+    .enter_timed   = timed_enter,
+};
+
+static void test_ring_waits_until_its_timeout_in_one_enter(void) {
+    fake_reset();
+    fake.consume = true;
+    timed = (typeof(timed)){ .result = -LC_ERR_TIME };
+    fake.report.features |= LIO_IORING_FEAT_EXT_ARG;
+    lio_ring ring;
+    TEST_REQUIRE_EQ(lio_ring_setup(&ring, &timed_kernel, SQ, CQ, lio_loop_ops), 0);
+    TEST_ASSERT(ring.features & LIO_IORING_FEAT_EXT_ARG);   /* as the kernel reported them */
+
+    /* What is staged, and a wait for one completion until the timeout,
+     * which ends it with -ETIME: 0 */
+    for (uint32_t i = 0; i < 2; i++) TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, i));
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 1500000000), 0);
+    TEST_ASSERT_EQ(timed.calls, 1);
+    TEST_ASSERT_EQ(timed.to_submit, 2u);
+    TEST_ASSERT_EQ(timed.min_complete, 1u);
+    TEST_ASSERT_EQ(timed.flags, LIO_IORING_ENTER_GETEVENTS);
+    TEST_ASSERT_EQ(timed.timeout.tv_sec, 1);
+    TEST_ASSERT_EQ(timed.timeout.tv_nsec, 500000000);
+    TEST_ASSERT_EQ(fake.enters, 0);
+    TEST_ASSERT_EQ(ring.enters, 1u);
+
+    /* A timeout past a day waits a day; one of 0 waits for nothing */
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, INT64_MAX), 0);
+    TEST_ASSERT_EQ(timed.timeout.tv_sec, 86400);
+    TEST_ASSERT_EQ(timed.timeout.tv_nsec, 0);
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 0), 0);
+    TEST_ASSERT_EQ(timed.timeout.tv_sec, 0);
+    TEST_ASSERT_EQ(timed.timeout.tv_nsec, 0);
+    TEST_ASSERT_EQ(timed.min_complete, 1u);
+
+    /* None: the plain wait, for ever */
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, -1), 0);
+    TEST_ASSERT_EQ(timed.calls, 3);
+    TEST_ASSERT_EQ(fake.enters, 1);
+    TEST_ASSERT_EQ(fake.enter_args[0][1], 1u);
+
+    /* A completion waiting and nothing staged: no enter. With something
+     * staged: it is submitted, with a wait for nothing */
+    fake_post(1, 9);
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 1000000), 0);
+    TEST_ASSERT_EQ(timed.calls, 3);
+    TEST_ASSERT_EQ(fake.enters, 1);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 3));
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, -1), 0);
+    TEST_ASSERT_EQ(timed.calls, 4);
+    TEST_ASSERT_EQ(timed.to_submit, 1u);
+    TEST_ASSERT_EQ(timed.timeout.tv_sec, 0);
+    TEST_ASSERT_EQ(timed.timeout.tv_nsec, 0);
+    lio_uring_cqe got[1];
+    TEST_ASSERT_EQ(lio_ring_reap(&ring, got, 1), 1u);
+
+    /* A signal: its error. A submission refused: one more enter, which
+     * submits nothing and waits for nothing, and 0 */
+    timed.result = -LC_ERR_INTR;
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 1000000), -LC_ERR_INTR);
+    fake.consume = false;
+    timed.result = -LC_ERR_BUSY;
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 4));
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 1000000), 0);
+    TEST_ASSERT_EQ(fake.enters, 2);
+    TEST_ASSERT_EQ(fake.enter_args[1][0], 0u);
+    TEST_ASSERT_EQ(fake.enter_args[1][1], 0u);
+    timed.result = -LC_ERR_BADF;
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 1000000), -LC_ERR_BADF);
+    lio_ring_close(&ring);
+
+    /* A kernel's table without the wait: an enter that waits for nothing */
+    fake_reset();
+    fake.consume = true;
+    fake_ring(&ring);
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, 5, 0, 8, 0, 1));
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 1000000), 0);
+    TEST_ASSERT_EQ(fake.enters, 1);
+    TEST_ASSERT_EQ(fake.enter_args[0][0], 1u);
+    TEST_ASSERT_EQ(fake.enter_args[0][1], 0u);
+}
+
+/* On Linux: the wait ends at its timeout, -ETIME, with nothing in flight,
+ * and at a completion before it */
+static void test_ring_on_linux_a_wait_ends_at_its_timeout(void) {
+    if (!have_ring) TEST_SKIP(NO_RING);
+    lio_ring ring;
+    linux_ring(&ring);
+    TEST_ASSERT(ring.features & LIO_IORING_FEAT_EXT_ARG);
+    int64_t began = lc_time_now_monotonic();
+    TEST_ASSERT_EQ(lio_ring_wait(&ring, 20000000), 0);
+    int64_t took = lc_time_now_monotonic() - began;
+    TEST_ASSERT(took >= 20000000);
+    TEST_ASSERT(took < 2000000000);
+
+    int32_t pipe[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(pipe, O_CLOEXEC), 0);
+    char buf[16];
+    TEST_REQUIRE(lio_ring_stage(&ring, LIO_IORING_OP_READ, pipe[0], (uint64_t)(uintptr_t)buf, sizeof buf, 0, 44));
+    TEST_REQUIRE_EQ(lc_kernel_write_bytes(pipe[1], "wait", 4), 4);
+    began = lc_time_now_monotonic();
+    lio_uring_cqe got[1];
+    uint32_t have = 0;
+    for (int i = 0; i < 100 && have == 0; i++) {
+        lc_sysret entered = lio_ring_wait(&ring, 5000000000LL);
+        TEST_ASSERT(entered == 0 || entered == -LC_ERR_INTR);
+        have = lio_ring_reap(&ring, got, 1);
+    }
+    TEST_ASSERT_EQ(have, 1u);
+    TEST_ASSERT(lc_time_now_monotonic() - began < 4000000000LL);
+    TEST_ASSERT_EQ(got[0].user_data, 44u);
+    TEST_ASSERT_EQ(got[0].res, 4);
+    lc_kernel_close_file(pipe[0]);
+    lc_kernel_close_file(pipe[1]);
+    lio_ring_close(&ring);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -1795,5 +1945,7 @@ int main(int argc, char **argv, char **envp) {
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_ring_on_linux_keeps_no_mapping_a_child_would_get);
 #endif
+    TEST_RUN(test_ring_waits_until_its_timeout_in_one_enter);
+    TEST_RUN(test_ring_on_linux_a_wait_ends_at_its_timeout);
     return test_main();
 }

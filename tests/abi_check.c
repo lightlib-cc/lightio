@@ -68,6 +68,12 @@ SAME_VALUE(LIO_IORING_RESTRICTION_SQE_OP, IORING_RESTRICTION_SQE_OP)
 SAME_VALUE(LIO_IORING_RESTRICTION_SQE_FLAGS_ALLOWED, IORING_RESTRICTION_SQE_FLAGS_ALLOWED)
 SAME_VALUE(LIO_IORING_REGISTER_PROBE, IORING_REGISTER_PROBE)
 
+/* The flags of a completion that src/ops.c checks */
+SAME_VALUE(LIO_IORING_CQE_F_BUFFER, IORING_CQE_F_BUFFER)
+SAME_VALUE(LIO_IORING_CQE_F_MORE, IORING_CQE_F_MORE)
+SAME_VALUE(LIO_IORING_CQE_F_SOCK_NONEMPTY, IORING_CQE_F_SOCK_NONEMPTY)
+SAME_VALUE(LIO_IORING_CQE_F_NOTIF, IORING_CQE_F_NOTIF)
+
 /* What only the tests use: each SQE flag */
 SAME_VALUE(LIO_IOSQE_FIXED_FILE, IOSQE_FIXED_FILE)
 SAME_VALUE(LIO_IOSQE_IO_DRAIN, IOSQE_IO_DRAIN)
@@ -197,3 +203,20 @@ SAME_FIELD(lio_uring_params, wq_fd, struct io_uring_params)
 SAME_FIELD(lio_uring_params, resv, struct io_uring_params)
 SAME_FIELD(lio_uring_params, sq_off, struct io_uring_params)
 SAME_FIELD(lio_uring_params, cq_off, struct io_uring_params)
+
+/* lio_run's wait (A.7): io_uring_enter's flag for its extended argument,
+ * the feature that says the kernel takes it, and the argument, whose
+ * field after sigmask_sz is pad in older UAPI headers and min_wait_usec
+ * in newer ones: checked by where it is and its size, through the fields
+ * around it, and the whole */
+SAME_VALUE(LIO_IORING_ENTER_EXT_ARG, IORING_ENTER_EXT_ARG)
+SAME_VALUE(LIO_IORING_FEAT_EXT_ARG, IORING_FEAT_EXT_ARG)
+SAME_SIZE(lio_uring_getevents_arg, struct io_uring_getevents_arg)
+SAME_FIELD(lio_uring_getevents_arg, sigmask, struct io_uring_getevents_arg)
+SAME_FIELD(lio_uring_getevents_arg, sigmask_sz, struct io_uring_getevents_arg)
+SAME_FIELD(lio_uring_getevents_arg, ts, struct io_uring_getevents_arg)
+_Static_assert(offsetof(lio_uring_getevents_arg, pad) ==
+                   offsetof(struct io_uring_getevents_arg, sigmask_sz) + sizeof(uint32_t) &&
+               offsetof(lio_uring_getevents_arg, pad) + sizeof(uint32_t) ==
+                   offsetof(struct io_uring_getevents_arg, ts),
+               "lio_uring_getevents_arg.pad is not the 32 bits between sigmask_sz and ts");

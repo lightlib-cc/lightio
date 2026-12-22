@@ -37,9 +37,26 @@
  * A's socket down, and leave A's stack mapped, so that the page cannot be
  * mapped there, and the data must not reach the stack. The program needs
  * io_uring, which qemu-user lacks, and skips there.
+ *
+ * A.6: the same four in lio_run's API, which has no listener of its own
+ * yet and no destroy: the test accepts A and B, and the run's tasks adopt
+ * them. A reads into a buffer on its stack; B waits for its client's word,
+ * forks the child that holds the ring's fd (and every other), and ends the
+ * run (src/task.h's lio_run_end_now, A.9's stop to come), whose end is the
+ * teardown. A must resume, with LC_ERR_CANCELED, only once its read is cut
+ * and reaped, and end, so that its stack is unmapped by the time lio_run
+ * returns, and the data that comes later must not reach the page mapped
+ * there. The run is on the test's thread, on a thread that lives on, or on
+ * one that has exited. In the faultinject build, B arms the rule that fails
+ * every io_uring_enter before it ends the run: lio_run must return EBADF
+ * and 2 tasks given up, A and the first task, at once, with no enter after
+ * the one that failed; A not resumed, its stack left mapped and its socket
+ * shut down, so that the data does not reach the stack. These need
+ * lio_run's io_uring (Linux 6.1), and skip without it.
  */
 
 #include "test.h"
+#include "../../src/task.h"
 #include <lightio/lightio.h>
 #include <lightc/async.h>
 #include <lightc/fault.h>
@@ -349,6 +366,263 @@ static void test_failed_ring_keeps_the_stack(void) {
 
 #endif /* LC_FAULTINJECT */
 
+/* ===== The same, in lio_run's API (A.6) ===== */
+
+#define WAIT_BOUND_MS 10000   /* A's read, and B's wait for its word: the run's end cuts them */
+
+static bool have_lio_run;
+static int32_t server_a = -1, server_b = -1;   /* the test's accepted ends, which A and B adopt */
+static _Atomic(int32_t) a_result = -1;          /* A's read's .error, once it resumed */
+static _Atomic(int32_t) holder_pid;             /* the child B forked */
+static _Atomic(int64_t) ended_at, returned_at;  /* B ended the run; lio_run returned */
+static lc_result run_result_a6;
+
+static lc_result read_handle(lio_handle h, void *buffer, uint32_t len) {
+    lio_task_op op = { .opcode = LIO_IORING_OP_READ, .addr = (uint64_t)(uintptr_t)buffer, .len = len,
+                       .asked = len, .on_handle = true, .handle = h };
+    return lio_task_wait_op(&op, lio_after_ms(WAIT_BOUND_MS));
+}
+
+/* A reads into a buffer on its stack, which nothing sends to before the
+ * end; it resumes only once its read is cut and reaped, and closes its
+ * handle */
+static void task_a(void *arg) {
+    (void)arg;
+    lio_handle_result h = lio_adopt(server_a);
+    if (h.error != 0) return;
+    char buf[64];
+    lc_bytes_fill(buf, 0, sizeof buf);
+    atomic_store(&a_buffer, (uintptr_t)buf);
+    lc_result r = read_handle(h.value, buf, sizeof buf);
+    atomic_store(&a_result, r.error);
+    atomic_store(&a_resumed, 1);
+    (void)lio_close(h.value);
+}
+
+/* B waits for its client's word, forks the holder, and ends the run: in
+ * the faultinject build, once its rule fails every io_uring_enter */
+static void task_b(void *arg) {
+    (void)arg;
+    lio_handle_result h = lio_adopt(server_b);
+    if (h.error != 0) return;
+    char word[4];
+    (void)read_handle(h.value, word, sizeof word);
+    atomic_store(&holder_pid, fork_holder());
+#ifdef LC_FAULTINJECT
+    if (fail_from_the_stop) {
+        lc_fault_rule every_enter = { .nr = SYS_io_uring_enter, .nth = 1, .count = 0, .error = LC_ERR_BADF };
+        stop_rule = lc_fault_arm(&every_enter);
+    }
+#endif
+    atomic_store(&ended_at, lc_time_now_monotonic());
+    lio_run_end_now();
+    (void)lio_close(h.value);
+}
+
+static void serves_a_and_b(void *arg) {
+    (void)arg;
+    lio_scope scope;
+    lio_scope_open(&scope);
+    (void)lio_spawn(&scope, task_a, NULL);
+    (void)lio_spawn(&scope, task_b, NULL);
+    (void)lio_scope_close(&scope, LIO_NO_DEADLINE);
+}
+
+static void ends_at_once(void *arg) {
+    (void)arg;
+}
+
+/* A and B connected, and accepted by the test: A's client socket, or -1,
+ * and B's in *b */
+static int32_t accepted_a_and_b(int32_t *b) {
+    *b = -1;
+    server_a = server_b = -1;
+    lc_socket_address any = lc_socket_address_create(127, 0, 0, 1, 0);
+    lc_result listener = lc_socket_listen_on(&any, 2);
+    if (lc_is_err(listener)) return -1;
+    lc_socket_address bound;
+    uint32_t length = sizeof bound;
+    int32_t a = -1;
+    if (lc_kernel_getsockname((int32_t)listener.value, &bound, &length) == 0) {
+        uint16_t port = lc_network_to_host_16(bound.port);
+        lc_result ca = lc_socket_connect_to(127, 0, 0, 1, port);
+        lc_result sa = lc_socket_accept_flags((int32_t)listener.value, NULL, NULL, 0);
+        lc_result cb = lc_socket_connect_to(127, 0, 0, 1, port);
+        lc_result sb = lc_socket_accept_flags((int32_t)listener.value, NULL, NULL, 0);
+        if (lc_is_ok(ca) && lc_is_ok(sa) && lc_is_ok(cb) && lc_is_ok(sb)) {
+            a = (int32_t)ca.value;
+            *b = (int32_t)cb.value;
+            server_a = (int32_t)sa.value;
+            server_b = (int32_t)sb.value;
+        }
+    }
+    lc_socket_close((int32_t)listener.value);
+    return a;
+}
+
+/* Once A waits in its read, B's word, which ends the run */
+static void word_to_b(int32_t b) {
+    if (!wait_for(&a_buffer)) return;
+    lc_time_sleep_milliseconds(10);   /* for the pass that submits A's read */
+    (void)lc_socket_send(b, "end", 3);
+}
+
+static void say_seen(uint8_t *page, bool late_write) {
+    say(page ? (late_write ? "  the page holds INFLIGHT-DATA: the kernel wrote it after the run's end\n"
+                           : "  the page where A's buffer was holds nothing late\n")
+             : "  A's stack is still mapped\n");
+    say("  lio_run: error ");
+    lc_print_signed(TEST_FD, run_result_a6.error);
+    say(", tasks given up ");
+    lc_print_signed(TEST_FD, run_result_a6.value);
+    say("; A's read gave ");
+    lc_print_signed(TEST_FD, atomic_load(&a_result));
+    lc_print_newline(TEST_FD);
+}
+
+/* --- The run on the test's thread --- */
+
+static _Atomic(uintptr_t) a6_ready;   /* the client may go */
+static _Atomic(uintptr_t) a6_go;      /* the run has returned: send DATA on A */
+static _Atomic(uintptr_t) a6_sent;
+static int32_t a6_client_a = -1, a6_client_b = -1;
+
+static int32_t a6_client(void *arg) {
+    (void)arg;
+    if (!wait_for(&a6_ready)) return 0;
+    word_to_b(a6_client_b);
+    if (!wait_for(&a6_go)) return 0;
+    (void)lc_socket_send(a6_client_a, DATA, DATA_LEN);
+    atomic_store(&a6_sent, 1);
+    return 0;
+}
+
+static void test_a_run_ended_on_its_thread_leaves_nothing_in_flight(void) {
+    if (!have_lio_run) TEST_SKIP(NO_IO_URING);
+    a6_client_a = accepted_a_and_b(&a6_client_b);
+    TEST_REQUIRE(a6_client_a >= 0 && a6_client_b >= 0);
+    lc_thread client;
+    TEST_REQUIRE_OK(lc_thread_create(&client, a6_client, NULL));
+    atomic_store(&a6_ready, 1);
+    run_result_a6 = lio_run(NULL, serves_a_and_b, NULL);   /* until B ends it */
+    TEST_REQUIRE_NEQ(atomic_load(&a_buffer), 0);
+    int32_t error;
+    uint8_t *page = map_where_a_was(&error);
+    atomic_store(&a6_go, 1);
+    bool sent = wait_for(&a6_sent);
+    lc_time_sleep_milliseconds(LATE_MS);
+    bool late_write = page != NULL && holds_data(atomic_load(&a_buffer));
+    end_holder(atomic_load(&holder_pid));
+    lc_thread_join(&client);
+
+    say_seen(page, late_write);
+    TEST_ASSERT(sent);
+    TEST_ASSERT_EQ(run_result_a6.error, 0);
+    TEST_ASSERT_EQ(run_result_a6.value, 0);
+    TEST_ASSERT(atomic_load(&holder_pid) > 0);
+    TEST_ASSERT_EQ(atomic_load(&a_resumed), 1);               /* resumed, to clean up */
+    TEST_ASSERT_EQ(atomic_load(&a_result), LC_ERR_CANCELED);  /* its read cut, not done */
+    TEST_ASSERT_NOT_NULL(page);                               /* its stack unmapped */
+    TEST_ASSERT(!late_write);
+    lc_socket_close(a6_client_a);
+    lc_socket_close(a6_client_b);
+}
+
+/* --- The run on a thread of its own, which lives on, or has exited --- */
+
+static bool a6_runner_waits;
+static _Atomic(uintptr_t) a6_runner_ran;
+static _Atomic(uintptr_t) a6_runner_release;
+
+static int32_t a6_run(void *arg) {
+    (void)arg;
+    run_result_a6 = lio_run(NULL, serves_a_and_b, NULL);
+    atomic_store(&returned_at, lc_time_now_monotonic());
+    atomic_store(&a6_runner_ran, 1);
+    if (a6_runner_waits) (void)wait_for(&a6_runner_release);
+    return 0;
+}
+
+/* The run on a thread of its own, until B ends it: then, the thread
+ * living on or exited, the page where A's buffer was must take no data */
+static void a6_ended_on_another_thread(bool waits, bool fails) {
+    int32_t b;
+    int32_t a = accepted_a_and_b(&b);
+    TEST_REQUIRE(a >= 0 && b >= 0);
+    a6_runner_waits = waits;
+#ifdef LC_FAULTINJECT
+    fail_from_the_stop = fails;
+#endif
+    lc_thread runner;
+    TEST_REQUIRE_OK(lc_thread_create(&runner, a6_run, NULL));
+    word_to_b(b);
+    bool ran = wait_for(&a6_runner_ran);
+    if (!waits) lc_thread_join(&runner);
+    TEST_REQUIRE(ran);
+    uintptr_t at = atomic_load(&a_buffer);
+    TEST_REQUIRE_NEQ(at, 0);
+    int32_t error;
+    uint8_t *page = map_where_a_was(&error);
+    (void)lc_socket_send(a, DATA, DATA_LEN);   /* refused, or kept in the socket */
+    lc_time_sleep_milliseconds(LATE_MS);
+    bool late_write = page != NULL && holds_data(at);
+    bool reached_the_stack = page == NULL && holds_data(at);
+    end_holder(atomic_load(&holder_pid));
+    if (waits) {
+        atomic_store(&a6_runner_release, 1);
+        lc_thread_join(&runner);
+    }
+
+    say_seen(page, late_write);
+    TEST_ASSERT(atomic_load(&holder_pid) > 0);
+    TEST_ASSERT(!late_write);
+    if (!fails) {
+        TEST_ASSERT_EQ(run_result_a6.error, 0);
+        TEST_ASSERT_EQ(run_result_a6.value, 0);
+        TEST_ASSERT_EQ(atomic_load(&a_resumed), 1);
+        TEST_ASSERT_EQ(atomic_load(&a_result), LC_ERR_CANCELED);
+        TEST_ASSERT_NOT_NULL(page);
+    } else {
+        TEST_ASSERT_EQ(run_result_a6.error, LC_ERR_BADF);
+        TEST_ASSERT_EQ(run_result_a6.value, 2);       /* A, and the first task, which waits for it */
+        TEST_ASSERT_EQ(atomic_load(&a_resumed), 0);
+        TEST_ASSERT_NULL(page);                        /* A's stack, kept */
+        TEST_ASSERT(!reached_the_stack);               /* the shutdown ended A's receive */
+        TEST_ASSERT(lc_kernel_fcntl(server_a, F_GETFD, 0) >= 0);   /* A's fd, left open */
+    }
+    if (page) lc_kernel_unmap_memory(page, lc_runtime_page_size());
+    lc_socket_close(a);
+    lc_socket_close(b);
+}
+
+static void test_a_run_ended_while_its_thread_lives_leaves_nothing_in_flight(void) {
+    if (!have_lio_run) TEST_SKIP(NO_IO_URING);
+    a6_ended_on_another_thread(true, false);
+}
+
+static void test_a_run_ended_on_a_thread_that_exited_leaves_nothing_in_flight(void) {
+    if (!have_lio_run) TEST_SKIP(NO_IO_URING);
+    a6_ended_on_another_thread(false, false);
+}
+
+#ifdef LC_FAULTINJECT
+static void test_a_run_whose_ring_fails_keeps_the_stack(void) {
+    if (!have_lio_run) TEST_SKIP(NO_IO_URING);
+    a6_ended_on_another_thread(true, true);
+    TEST_REQUIRE_OK(stop_rule);
+    uint64_t failed = lc_fault_hits(stop_rule.value);
+    lc_fault_disarm(stop_rule.value);
+    int64_t took_ns = atomic_load(&returned_at) - atomic_load(&ended_at);
+    say("  io_uring_enter failed ");
+    lc_print_unsigned(TEST_FD, failed);
+    say(" time(s); the run returned ");
+    lc_print_signed(TEST_FD, took_ns / 1000);
+    say(" us after its end began\n");
+    TEST_ASSERT_EQ(failed, 1u);              /* no enter after the one that failed */
+    TEST_ASSERT(took_ns < 100000000);        /* it gave up at once, not at its bound */
+}
+#endif
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -356,12 +630,19 @@ int main(int argc, char **argv, char **envp) {
     lc_result_ptr ring = lc_async_ring_create(4);
     have_io_uring = lc_ptr_is_ok(ring);
     if (have_io_uring) lc_async_ring_destroy(ring.value);
+    have_lio_run = have_io_uring && lc_is_ok(lio_run(NULL, ends_at_once, NULL));   /* A.6 */
 
     TEST_RUN(test_destroyed_on_the_loops_thread);
     TEST_RUN(test_destroyed_while_the_loops_thread_lives);
     TEST_RUN(test_destroyed_after_the_loops_thread_exited);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_failed_ring_keeps_the_stack);
+#endif
+    TEST_RUN(test_a_run_ended_on_its_thread_leaves_nothing_in_flight);              /* A.6 */
+    TEST_RUN(test_a_run_ended_while_its_thread_lives_leaves_nothing_in_flight);     /* A.6 */
+    TEST_RUN(test_a_run_ended_on_a_thread_that_exited_leaves_nothing_in_flight);    /* A.6 */
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_a_run_whose_ring_fails_keeps_the_stack);                          /* A.6 */
 #endif
     return test_main();
 }

@@ -1,0 +1,10 @@
+# tasks-heap-order: the deadlines' heap, nearest first, so that they fire
+# in their order (design.md, 5.2). Taken out: a sift down that takes the
+# left child always, so that the heap's first is not the nearest, and a
+# later deadline fires before an earlier one.
+@@ src/task.c
+<<<
+        if (child + 1 < run->heap_len && lio_heap_before(run, run->heap[child + 1], run->heap[child])) child++;
+===
+        /* V.1's unfix: the left child always */
+>>>

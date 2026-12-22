@@ -1,0 +1,13 @@
+# eintr-cut: A.6's EINTR rule (src/task.h, LIO_EINTR_AFTER_OUR_CANCEL_IS_CUT):
+# a request that the loop cancelled, which the kernel then ends with
+# -EINTR, as Linux's io-wq does to a request its worker runs as the cancel
+# finds it, was cut by that cancel, and its wait gives the cancel's reason.
+# Taken out: the wait gives LC_ERR_INTR, which tells the task nothing of
+# its cancel. Not a defect: the rule is a decision, and this proof shows
+# that the simulation's model holds the loop to the one taken.
+@@ src/task.c
+<<<
+    if (LIO_EINTR_AFTER_OUR_CANCEL_IS_CUT && why != 0 && t->cut && got == -LC_ERR_INTR) {
+===
+    if (false && why != 0 && t->cut && got == -LC_ERR_INTR) {   /* V.1's unfix: no EINTR rule */
+>>>

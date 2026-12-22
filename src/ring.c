@@ -7,6 +7,7 @@
 
 #include "ring.h"
 #include <lightc/assert.h>
+#include <lightc/socket.h>   /* LC_SHUT_BOTH */
 #include <lightc/string.h>
 
 /* What lc_panic says of an index the kernel wrote out of bounds */
@@ -72,6 +73,34 @@ static void lio_linux_close(int32_t fd) {
     (void)lc_kernel_close_file(fd);
 }
 
+static lc_sysret lio_linux_clock(lc_timespec *now) {
+    return lc_kernel_get_clock(LC_CLOCK_MONOTONIC, now);
+}
+
+static lc_sysret lio_linux_random(void *buffer, size_t length) {
+    return lc_kernel_get_random(buffer, length, 0);
+}
+
+static lc_sysret lio_linux_shutdown(int32_t fd, int32_t how) {
+    return lc_syscall2(SYS_shutdown, fd, how);
+}
+
+static lc_sysret lio_linux_close_file(int32_t fd) {
+    return lc_kernel_close_file(fd);
+}
+
+/* lightc's lc_kernel_io_ring_enter passes its last two arguments as 0, so
+ * the enter with IORING_ENTER_EXT_ARG is made by the raw system call: no
+ * signal mask, and the timeout, which the kernel copies as the enter
+ * begins. */
+static lc_sysret lio_linux_enter_timed(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+                                       const lio_timespec *timeout) {
+    lio_uring_getevents_arg arg = { .sigmask = 0, .sigmask_sz = 0, .pad = 0,
+                                    .ts = (uint64_t)(uintptr_t)timeout };
+    return lc_syscall6(SYS_io_uring_enter, fd, to_submit, min_complete, flags | LIO_IORING_ENTER_EXT_ARG,
+                       (int64_t)(uintptr_t)&arg, (int64_t)sizeof arg);
+}
+
 const lio_ring_kernel lio_ring_linux = {
     .setup         = lio_linux_setup,
     .enter         = lio_linux_enter,
@@ -79,7 +108,37 @@ const lio_ring_kernel lio_ring_linux = {
     .map           = lio_linux_map,
     .unmap         = lio_linux_unmap,
     .close         = lio_linux_close,
+    .clock         = lio_linux_clock,
+    .random        = lio_linux_random,
+    .shutdown      = lio_linux_shutdown,
+    .close_file    = lio_linux_close_file,
+    .enter_timed   = lio_linux_enter_timed,
 };
+
+/* The calls beside the ring: the kernel's table's, or Linux's own where it
+ * names none (ring.h) */
+
+lc_sysret lio_ring_clock(const lio_ring *ring, lc_timespec *now) {
+    return (ring->kernel->clock ? ring->kernel->clock : lio_linux_clock)(now);
+}
+
+int64_t lio_ring_now(const lio_ring *ring) {
+    lc_timespec now;
+    if (lio_ring_clock(ring, &now) < 0) return 0;
+    return now.seconds * 1000000000LL + now.nanoseconds;
+}
+
+lc_sysret lio_ring_random(const lio_ring *ring, void *buffer, size_t length) {
+    return (ring->kernel->random ? ring->kernel->random : lio_linux_random)(buffer, length);
+}
+
+void lio_ring_shutdown(const lio_ring *ring, int32_t fd) {
+    (void)(ring->kernel->shutdown ? ring->kernel->shutdown : lio_linux_shutdown)(fd, LC_SHUT_BOTH);
+}
+
+void lio_ring_close_file(const lio_ring *ring, int32_t fd) {
+    (void)(ring->kernel->close_file ? ring->kernel->close_file : lio_linux_close_file)(fd);
+}
 
 /* ========================================================================
  * Set-up, and the checks of what the kernel reports
@@ -255,6 +314,7 @@ int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t s
     }
 
     ring->fd           = (int32_t)fd;
+    ring->features     = params.features;
     ring->pid          = lc_kernel_get_process_id();
     ring->queues       = queues.value;
     ring->queues_size  = queues_size;
@@ -376,6 +436,31 @@ lc_sysret lio_ring_submit_and_wait(lio_ring *ring) {
         ring->enters++;
         (void)ring->kernel->enter(ring->fd, 0, 0, LIO_IORING_ENTER_GETEVENTS);
     }
+    return got < 0 ? got : 0;
+}
+
+lc_sysret lio_ring_wait(lio_ring *ring, int64_t timeout_ns) {
+    lio_publish(ring);
+    uint32_t offered = ring->published - lio_sq_head(ring);
+    if (lio_ring_ready(ring) > 0) {
+        if (offered == 0) return 0;
+        timeout_ns = 0;   /* submit, and wait for nothing: completions are there */
+    }
+    if (timeout_ns > LIO_RING_WAIT_MAX_NS) timeout_ns = LIO_RING_WAIT_MAX_NS;
+    lio_timespec timeout = { .tv_sec = timeout_ns / 1000000000, .tv_nsec = timeout_ns % 1000000000 };
+    ring->enters++;
+    lc_sysret got;
+    if (timeout_ns < 0)
+        got = ring->kernel->enter(ring->fd, offered, 1, LIO_IORING_ENTER_GETEVENTS);
+    else if (ring->kernel->enter_timed != NULL)
+        got = ring->kernel->enter_timed(ring->fd, offered, 1, LIO_IORING_ENTER_GETEVENTS, &timeout);
+    else
+        got = ring->kernel->enter(ring->fd, offered, 0, LIO_IORING_ENTER_GETEVENTS);
+    if (got == -LC_ERR_AGAIN || got == -LC_ERR_BUSY) {
+        ring->enters++;
+        (void)ring->kernel->enter(ring->fd, 0, 0, LIO_IORING_ENTER_GETEVENTS);
+    }
+    if (got == -LC_ERR_TIME || got == -LC_ERR_AGAIN || got == -LC_ERR_BUSY) return 0;
     return got < 0 ? got : 0;
 }
 

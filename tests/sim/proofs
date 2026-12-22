@@ -1,0 +1,62 @@
+# The simulated kernel's proofs: for each past defect of the ledger and of
+# tests/regress/manifest that concerns order or lifetime, a seed from which
+# the simulation finds the defect once its fix is taken out.
+#
+# tests/sim/unfix/<id>.unfix takes the fix out of a copy of src/, and says
+# what the fix was; ./configure hosted builds the loop of each copy with the
+# simulated kernel, as build/sim/unfix/<id>/lio_sim. tests/sim/run.sh runs,
+# for each line below, build/sim/lio_sim --seed SEED, which must pass, and
+# the unfixed program with the same seed, which must fail and say the text
+# after the seed, a line of the simulation's, of the loop's lc_panic or of
+# ASan's report.
+#
+# A seed's run depends on the loop's code: a change to the loop may move a
+# defect to other seeds. When a line's seed no longer finds its defect,
+# look for one that does, as
+#     build/sim/unfix/<id>/lio_sim --seeds 1-1000
+# prints each that fails, and write it here, with the text its run says.
+# When an unfix no longer applies, tests/sim/unfix.py says so: write it
+# again for the source as it is.
+#
+# Format: "id seed text", one a line; "#" starts a comment.
+
+late-cancel                13  a completion names a record that is not in flight
+LIO-deferred-work          14  (LIO-deferred-work)
+LIO-two-enters              1  (LIO-two-enters)
+LIO-register-calls          1  invariant 7.2
+xm-destroy-inflight-unmap   1  AddressSanitizer: use-after-poison
+xm-destroy-give-up          1  AddressSanitizer: heap-use-after-free
+LIO-shutdown-leak           1  (LIO-shutdown-leak)
+
+# A.7's, which are no past defects: each takes out one rule of lio_run's
+# deadlines, so that the checks of design.md's 5.2 and 5.3, the run's own
+# and lio_sim --tasks's model, are seen to find its break. A seed written
+# tN is seed N of lio_sim --tasks.
+tasks-deferred-work        t12 (LIO-deferred-work)
+tasks-one-result           t2  where the peer sent
+tasks-no-timeout           t1  the loop waits for ever
+tasks-heap-order           t1  a deadline fired after a later one
+
+# A.8's, no past defect either: lio_close with the fd closed at once, a
+# read still in flight on it (design.md's 2.5), which the second part of
+# lio_sim's run (lio_run's handles) finds.
+handle-close-in-flight      1  invariant 2.5
+
+# A.6's: LIO-no-cleanup, the defect it closes, and four of its rules taken
+# out, each found by the second part of a lio_sim --tasks seed's run, the
+# cleanup's, the first part passing: a task resumed from a cancelled wait
+# before its read's last completion is reaped (2.1, the loop's own check);
+# the stacks of the tasks given up unmapped (2.3); no bound on the end of
+# a run; the end of a run giving up its tasks without resuming them; a
+# wait in a grace that the grace's end does not bound; the EINTR rule
+# taken out, while src/task.h has it; the 0.1.x panic at an enter that
+# fails for good; and a sleep in a grace left to its deadline as the ring
+# fails.
+task-cancel-cleanup         t1  a task would resume before its operation's last completion was reaped
+run-end-give-up             t12 invariant 2.3
+run-end-bound               t4  past the end's bound
+LIO-no-cleanup              t4  (LIO-no-cleanup)
+grace-bound                 t4  outlives the grace
+eintr-cut                   t27 gives LC_ERR_INTR
+ring-failure-panic          t12 io_uring_enter failed
+ring-failure-sleeps         t482 with nothing of its in the kernel

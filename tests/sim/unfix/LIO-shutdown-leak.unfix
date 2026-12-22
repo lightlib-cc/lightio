@@ -1,0 +1,12 @@
+# LIO-shutdown-leak: 0.1.0's fix: the end of a loop releases every
+# connection it still holds, closing its socket as well as unmapping its
+# stack. Taken out: the teardown unmaps the stacks and closes no socket,
+# as lio_loop_destroy did before the fix.
+@@ src/lightio.c
+<<<
+static void lio_slot_release(lio_loop *loop, lio_slot *s) {
+    if (s->fd >= 0) lio_ring_close_file(&loop->ring, s->fd);
+===
+static void lio_slot_release(lio_loop *loop, lio_slot *s) {
+    /* V.1's unfix: the socket is not closed */
+>>>

@@ -3,7 +3,7 @@
  * handler was given, while that handler runs, and stop the program with
  * lc_panic otherwise.
  *
- * lio_read, lio_write, lio_sleep, lio_close and lio_stream_fd took any
+ * lio_read, lio_write, lio_sleep, lio_stream_close and lio_stream_fd took any
  * stream and acted on it as their caller's own. A handler that used
  * another handler's stream suspended itself into that handler's slot,
  * saving its context over the one that slot held, and both handlers were
@@ -28,7 +28,7 @@
 typedef enum { CALL_READ, CALL_WRITE, CALL_SLEEP, CALL_CLOSE, CALL_FD } misuse_call;
 
 static const char *const call_names[] = {
-    "lio_read", "lio_write", "lio_sleep", "lio_close", "lio_stream_fd",
+    "lio_read", "lio_write", "lio_sleep", "lio_stream_close", "lio_stream_fd",
 };
 
 static misuse_call the_call;
@@ -41,7 +41,7 @@ static void make_the_call(lio_stream *stream) {
     case CALL_READ:  (void)lio_read(stream, &byte, 1); break;
     case CALL_WRITE: (void)lio_write(stream, &byte, 1); break;
     case CALL_SLEEP: (void)lio_sleep(stream, 1); break;
-    case CALL_CLOSE: lio_close(stream); break;
+    case CALL_CLOSE: lio_stream_close(stream); break;
     case CALL_FD:    (void)lio_stream_fd(stream); break;
     }
 }
@@ -91,7 +91,7 @@ static void test_another_handlers_stream_in_lio_sleep(void) {
     another_handlers_stream_in(CALL_SLEEP);
 }
 
-static void test_another_handlers_stream_in_lio_close(void) {
+static void test_another_handlers_stream_in_lio_stream_close(void) {
     MISUSE_REQUIRE();
     another_handlers_stream_in(CALL_CLOSE);
 }
@@ -191,7 +191,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_another_handlers_stream_in_lio_read);
     TEST_RUN(test_another_handlers_stream_in_lio_write);
     TEST_RUN(test_another_handlers_stream_in_lio_sleep);
-    TEST_RUN(test_another_handlers_stream_in_lio_close);
+    TEST_RUN(test_another_handlers_stream_in_lio_stream_close);
     TEST_RUN(test_another_handlers_stream_in_lio_stream_fd);
     TEST_RUN(test_stream_whose_handler_returned);
     TEST_RUN(test_stream_from_another_thread);

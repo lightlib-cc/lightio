@@ -1,0 +1,14 @@
+# ring-failure-sleeps: A.6's rule that, once the ring fails, no deadline
+# can be waited for, as no enter follows: each sleep ends at once, a
+# sleep in a grace too, which the end's cancel passes by, its task being
+# cancelled already. Taken out: a task asleep in its grace as the ring
+# fails is given up, though nothing of its is in the kernel, and its lock,
+# its memory and its handle stay held.
+@@ src/task.c
+<<<
+    for (uint32_t i = 0; i < run->used; i++)
+        if (run->tasks[i].state == TASK_WAITING && run->tasks[i].wait == WAIT_SLEEP)
+            lio_end_wait(run, i, LC_ERR_CANCELED);
+===
+    /* V.1's unfix: the sleeps in a grace are left to their deadlines */
+>>>

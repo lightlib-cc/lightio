@@ -1,0 +1,14 @@
+# LIO-two-enters: 0.1.1's fix (A.2's, f030c98): a pass submits and waits
+# in one io_uring_enter. Taken out: it submits in one enter, which waits
+# for nothing, and then waits in another, as lc_async did for 0.1.0.
+@@ src/ring.c
+<<<
+lc_sysret lio_ring_submit_and_wait(lio_ring *ring) {
+    lio_publish(ring);
+    if (lio_ring_ready(ring) > 0) return 0;
+===
+lc_sysret lio_ring_submit_and_wait(lio_ring *ring) {
+    lio_publish(ring);
+    (void)lio_ring_submit(ring);   /* V.1's unfix: an enter only to submit */
+    if (lio_ring_ready(ring) > 0) return 0;
+>>>

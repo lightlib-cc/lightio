@@ -1,0 +1,18 @@
+# LIO-register-calls: 0.1.1's fix (A.3's, 3fa972a): the restrictions allow
+# one register call, the enable, which an enabled ring refuses, so that
+# Linux 7.0 holds the enabled ring to them; and each enable checks that
+# the kernel refuses a probe they do not allow. Taken out: no
+# IORING_RESTRICTION_REGISTER_OP entry, and no check, as at 404610e.
+@@ src/ring.c
+<<<
+    allowed[count].opcode = LIO_IORING_RESTRICTION_REGISTER_OP;
+    allowed[count].value = LIO_IORING_REGISTER_ENABLE_RINGS;
+    count++;
+===
+>>>
+@@ src/ring.c
+<<<
+    if (check != -LC_ERR_ACCES) {
+===
+    if (check != -LC_ERR_ACCES && false) {   /* V.1's unfix: no check */
+>>>

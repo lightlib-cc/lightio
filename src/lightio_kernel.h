@@ -60,6 +60,17 @@ typedef struct {
     uint32_t flags;          /* IORING_CQE_F_* */
 } lio_uring_cqe;
 
+/* The flags of a completion, IORING_CQE_F_*, that src/ops.c checks
+ * against what its operation may have (rule 8): a buffer id in the upper
+ * 16 bits, only for an operation that selected a buffer; more completions
+ * to follow, only for multishot and zero-copy; more bytes waiting on the
+ * socket, which a receive or an accept may say; and a zero-copy send's
+ * notification. Any other bit set is refused. */
+#define LIO_IORING_CQE_F_BUFFER        (1U << 0)
+#define LIO_IORING_CQE_F_MORE          (1U << 1)
+#define LIO_IORING_CQE_F_SOCK_NONEMPTY (1U << 2)
+#define LIO_IORING_CQE_F_NOTIF         (1U << 3)
+
 /* --- io_uring: the set-up --- */
 
 /* struct io_sqring_offsets and struct io_cqring_offsets: where each field
@@ -213,5 +224,24 @@ typedef struct {
     int64_t tv_sec;
     int64_t tv_nsec;
 } lio_timespec;
+
+/* --- io_uring: the wait of lio_run, bounded by its nearest deadline ---
+ *
+ * io_uring_enter's flag that says its last two arguments are a struct
+ * io_uring_getevents_arg and its size (Linux 5.11), and the feature that
+ * io_uring_setup reports for it. The struct's ts names a struct
+ * __kernel_timespec, relative to the enter, at which a wait for
+ * completions ends with -ETIME; no signal mask is given. The field after
+ * sigmask_sz was pad up to Linux 6.12, and is min_wait_usec since, which
+ * lightio leaves 0, as 6.1 requires of pad. */
+#define LIO_IORING_ENTER_EXT_ARG        (1U << 3)
+#define LIO_IORING_FEAT_EXT_ARG         (1U << 8)
+
+typedef struct {
+    uint64_t sigmask;
+    uint32_t sigmask_sz;
+    uint32_t pad;
+    uint64_t ts;
+} lio_uring_getevents_arg;
 
 #endif /* LIGHTIO_SRC_LIGHTIO_KERNEL_H */

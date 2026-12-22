@@ -1,0 +1,15 @@
+# LIO-deferred-work: 0.1.1's fix (A.2's, f9c4a3f): a time counts as
+# settled only once the kernel says, with IORING_SQ_TASKRUN, that it holds
+# none of the ring's deferred work, and a pass with a deadline due runs
+# that work first. Taken out: any enter made since the time settles it, as
+# at f030c98, which holds only for a kernel that runs all its work in one
+# enter, as Linux 6.1 to 6.12 do.
+@@ src/lightio.c
+<<<
+static bool lio_settle(lio_loop *loop) {
+    if (!lio_ring_deferred(&loop->ring)) return true;
+===
+static bool lio_settle(lio_loop *loop) {
+    if (loop != NULL) return true;   /* V.1's unfix: any enter settles */
+    if (!lio_ring_deferred(&loop->ring)) return true;
+>>>

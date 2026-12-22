@@ -23,9 +23,21 @@
  * and the counts are those around the second. With the defect, every
  * connection stayed open, its socket and, for the threaded loop, its stack
  * kept. The program needs io_uring, which qemu-user lacks, and skips there.
+ *
+ * A.6: the same two in lio_run's API, which has no listener of its own yet:
+ * the test accepts the CLIENTS connections, and the tasks of WORKERS runs,
+ * each on a thread of its own, or of one run, adopt them; each task reads
+ * its client's ping, then waits in a second read, and a task of each run
+ * ends the run (src/task.h's lio_run_end_now, A.9's stop to come) once the
+ * test says so. Each reader must resume with LC_ERR_CANCELED, its read cut
+ * and reaped, close its handle and end; each run return 0, with no task
+ * given up; each client see its connection closed within CLOSED_MS; and
+ * the process hold the fds and the VmSize it held before, around a second
+ * round. These need lio_run's io_uring (Linux 6.1), and skip without it.
  */
 
 #include "test.h"
+#include "../../src/task.h"
 #include <lightio/lightio.h>
 #include <lightc/async.h>
 #include <lightc/io.h>
@@ -269,6 +281,182 @@ static void test_destroy_releases_open_connections(void) {
     releases_open_connections(false);
 }
 
+/* ===== The same, in lio_run's API (A.6) ===== */
+
+#define READ_BOUND_MS 10000   /* a reader's second read, which the end of its run cuts */
+
+static bool have_lio_run;
+
+typedef struct {
+    int32_t   fds[CLIENTS];   /* the server's end of each connection the run serves */
+    int32_t   count;
+    lc_result result;
+    lc_thread thread;
+} task_run;
+
+static task_run task_runs[WORKERS];
+static _Atomic(int32_t) tasks_reading;     /* readers in their second read */
+static _Atomic(int32_t) tasks_cancelled;   /* readers it ended with LC_ERR_CANCELED */
+static _Atomic(int32_t) tasks_end;         /* the test says: end the runs */
+
+static lc_result read_handle(lio_handle h, void *buffer, uint32_t len, lio_deadline by) {
+    lio_task_op op = { .opcode = LIO_IORING_OP_READ, .addr = (uint64_t)(uintptr_t)buffer, .len = len,
+                       .asked = len, .on_handle = true, .handle = h };
+    return lio_task_wait_op(&op, by);
+}
+
+static void serves_one(void *arg) {
+    lio_handle_result h = lio_adopt((int32_t)(intptr_t)arg);
+    if (h.error != 0) return;
+    char buf[64];
+    lc_result r = read_handle(h.value, buf, sizeof buf, lio_after_ms(REPLY_WAIT_MS));
+    if (r.error == 0 && r.value == 4) {
+        atomic_fetch_add(&tasks_reading, 1);
+        r = read_handle(h.value, buf, sizeof buf, lio_after_ms(READ_BOUND_MS));
+        if (r.error == LC_ERR_CANCELED && r.value == 0) atomic_fetch_add(&tasks_cancelled, 1);
+    }
+    (void)lio_close(h.value);
+}
+
+static void ends_on_the_word(void *arg) {
+    (void)arg;
+    for (int32_t ms = 0; ms < READ_BOUND_MS && !atomic_load(&tasks_end); ms++)
+        if (lc_is_err(lio_sleep_until(lio_after_ms(1)))) return;
+    lio_run_end_now();
+}
+
+static void serves_its_connections(void *arg) {
+    task_run *tr = arg;
+    lio_scope scope;
+    lio_scope_open(&scope);
+    for (int32_t i = 0; i < tr->count; i++)
+        if (lc_is_err(lio_spawn(&scope, serves_one, (void *)(intptr_t)tr->fds[i]))) lc_kernel_close_file(tr->fds[i]);
+    (void)lio_spawn(&scope, ends_on_the_word, NULL);
+    (void)lio_scope_close(&scope, LIO_NO_DEADLINE);
+}
+
+static int32_t runs_tasks(void *arg) {
+    task_run *tr = arg;
+    tr->result = lio_run(NULL, serves_its_connections, tr);
+    return 0;
+}
+
+static void ends_at_once(void *arg) {
+    (void)arg;
+}
+
+/* Waits up to REPLY_WAIT_MS for *count to reach `want` */
+static bool count_reaches(_Atomic(int32_t) *count, int32_t want) {
+    for (int32_t ms = 0; ms < REPLY_WAIT_MS; ms++) {
+        if (atomic_load(count) >= want) return true;
+        lc_time_sleep_milliseconds(1);
+    }
+    return false;
+}
+
+/* One round: CLIENTS connections, accepted by the test and served by the
+ * tasks of `runs` runs, each on a thread of its own, ended with every
+ * reader waiting. .served is how many readers waited in their second read
+ * as the runs were ended, .run_value the sum of the tasks given up */
+static round_seen task_round(int32_t runs, int32_t *cancelled) {
+    round_seen seen = { false, 0, 0, { -1, -1 }, { -1, -1 }, -1, -1 };
+    lc_socket_address any = lc_socket_address_create(127, 0, 0, 1, 0);
+    lc_result listener = lc_socket_listen_on(&any, CLIENTS);
+    if (lc_is_err(listener)) return seen;
+    lc_socket_address bound;
+    uint32_t length = sizeof bound;
+    if (lc_kernel_getsockname((int32_t)listener.value, &bound, &length) != 0) return seen;
+    uint16_t port = lc_network_to_host_16(bound.port);
+    seen.serving = measure();
+    int32_t clients[CLIENTS];
+    for (int32_t r = 0; r < runs; r++) task_runs[r].count = 0;
+    for (int32_t i = 0; i < CLIENTS; i++) {
+        lc_result c = lc_socket_connect_to(127, 0, 0, 1, port);
+        clients[i] = lc_is_ok(c) ? (int32_t)c.value : -1;
+        lc_result a = lc_socket_accept_flags((int32_t)listener.value, NULL, NULL, 0);
+        if (lc_is_err(a)) return seen;
+        task_run *tr = &task_runs[i % runs];
+        tr->fds[tr->count++] = (int32_t)a.value;
+    }
+    lc_socket_close((int32_t)listener.value);
+    atomic_store(&tasks_reading, 0);
+    atomic_store(&tasks_cancelled, 0);
+    atomic_store(&tasks_end, 0);
+    for (int32_t r = 0; r < runs; r++) {
+        task_runs[r].result = lc_err(-1);
+        if (lc_is_err(lc_thread_create(&task_runs[r].thread, runs_tasks, &task_runs[r]))) return seen;
+    }
+    for (int32_t i = 0; i < CLIENTS; i++)
+        if (clients[i] >= 0) (void)lc_socket_send(clients[i], "ping", 4);
+    (void)count_reaches(&tasks_reading, CLIENTS);
+    seen.served = atomic_load(&tasks_reading);
+    atomic_store(&tasks_end, 1);
+    seen.run_error = 0;
+    seen.run_value = 0;
+    for (int32_t r = 0; r < runs; r++) {
+        lc_thread_join(&task_runs[r].thread);
+        if (seen.run_error == 0) seen.run_error = task_runs[r].result.error;
+        seen.run_value += task_runs[r].result.value;
+    }
+    seen.closed = closed_clients(clients);
+    for (int32_t i = 0; i < CLIENTS; i++)
+        if (clients[i] >= 0) lc_socket_close(clients[i]);
+    seen.returned = measure();
+    *cancelled = atomic_load(&tasks_cancelled);
+    seen.ok = true;
+    return seen;
+}
+
+static void tasks_release_open_connections(int32_t runs) {
+    int32_t cancelled[2] = { -1, -1 };
+    held start = measure();
+    round_seen first = task_round(runs, &cancelled[0]);
+    TEST_REQUIRE(first.ok);
+    held before = measure();
+    round_seen second = task_round(runs, &cancelled[1]);
+    TEST_REQUIRE(second.ok);
+    held after = measure();
+
+    say_held("  before the first round", start);
+    say_held("  before the second", before);
+    say_held("  after it", after);
+    say_held("  in it, the connections accepted", second.serving);
+    say_held("  once the runs returned", second.returned);
+    say_number("  the readers waiting as their run ended, of ", CLIENTS);
+    say_number(": ", first.served);
+    say_number(" and ", second.served);
+    say_number("; ended by the cancel: ", cancelled[0]);
+    say_number(" and ", cancelled[1]);
+    say_number("; their clients closed: ", first.closed);
+    say_number(" and ", second.closed);
+    lc_print_newline(TEST_FD);
+
+    TEST_ASSERT_EQ(first.served, CLIENTS);
+    TEST_ASSERT_EQ(second.served, CLIENTS);
+    TEST_ASSERT_EQ(cancelled[0], CLIENTS);       /* each resumed, its read cut */
+    TEST_ASSERT_EQ(cancelled[1], CLIENTS);
+    TEST_ASSERT_EQ(first.closed, CLIENTS);       /* each handle closed */
+    TEST_ASSERT_EQ(second.closed, CLIENTS);
+    TEST_ASSERT_EQ(first.run_error, 0);
+    TEST_ASSERT_EQ(second.run_error, 0);
+    TEST_ASSERT_EQ(first.run_value, 0);          /* no task given up */
+    TEST_ASSERT_EQ(second.run_value, 0);
+    TEST_ASSERT(start.fds >= 0 && start.vm_kb >= 0);
+    TEST_ASSERT_EQ(after.fds, start.fds);
+    TEST_ASSERT_EQ(after.fds, before.fds);
+    TEST_ASSERT_EQ(after.vm_kb, before.vm_kb);   /* each stack, each run's ring and tables, unmapped */
+}
+
+static void test_runs_on_threads_release_open_connections(void) {
+    if (!have_lio_run) TEST_SKIP(NO_IO_URING);
+    tasks_release_open_connections(WORKERS);
+}
+
+static void test_a_run_releases_open_connections(void) {
+    if (!have_lio_run) TEST_SKIP(NO_IO_URING);
+    tasks_release_open_connections(1);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -276,8 +464,11 @@ int main(int argc, char **argv, char **envp) {
     lc_result_ptr ring = lc_async_ring_create(4);
     have_io_uring = lc_ptr_is_ok(ring);
     if (have_io_uring) lc_async_ring_destroy(ring.value);
+    have_lio_run = have_io_uring && lc_is_ok(lio_run(NULL, ends_at_once, NULL));   /* A.6 */
 
     TEST_RUN(test_threaded_run_releases_open_connections);
     TEST_RUN(test_destroy_releases_open_connections);
+    TEST_RUN(test_runs_on_threads_release_open_connections);   /* A.6 */
+    TEST_RUN(test_a_run_releases_open_connections);            /* A.6 */
     return test_main();
 }

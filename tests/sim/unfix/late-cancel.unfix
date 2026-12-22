@@ -1,0 +1,20 @@
+# late-cancel, for A.4's table of operations (src/ops.c): 0.1.0's fix, that
+# a cancel that arrives after its request completed cannot touch the slot's
+# next request, is now the record's: it is freed only once its cancel too
+# has completed, and its generation advances then. Taken out: a record is
+# done at its request's last completion, a cancel still due or not, and
+# keeps its generation, so the slot's next request has the late cancel's
+# tag, as before the fix.
+@@ src/ops.c
+<<<
+    bool last = op->due == 0 && op->cancels == 0;
+===
+    bool last = op->due == 0;   /* V.1's unfix: a cancel still due is not waited for */
+>>>
+@@ src/ops.c
+<<<
+    op->generation = (op->generation + 1) & LIO_OPS_GENERATION_MASK;
+    op->state = LIO_OP_FREE;
+===
+    op->state = LIO_OP_FREE;   /* V.1's unfix: the generation stays */
+>>>

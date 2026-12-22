@@ -1,0 +1,14 @@
+# run-end-give-up: A.6's rule that a task the run's end gives up keeps its
+# stack mapped, for the life of the process, as the kernel may still write
+# into it (design.md, 2.4). Taken out: lio_run unmaps the stack of each task
+# it gave up, as the 0.1.x teardown once did (xm-destroy-inflight-unmap),
+# with the task's read still in flight into a buffer there.
+@@ src/task.c
+<<<
+            (void)lio_ops_abandon(&run->ops);
+===
+            (void)lio_ops_abandon(&run->ops);
+            for (uint32_t i = 0; i < run->used; i++)   /* V.1's unfix: their stacks unmapped */
+                if (run->tasks[i].state != TASK_FREE && run->tasks[i].state != TASK_ENDED)
+                    lc_coroutine_stack_unmap(run->tasks[i].map, run->tasks[i].map_size);
+>>>

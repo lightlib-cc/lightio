@@ -102,6 +102,32 @@ typedef struct {
     /* munmap(address, length), and close(fd) */
     void (*unmap)(void *address, size_t length);
     void (*close)(int32_t fd);
+
+    /* The calls the loop makes of the kernel beside its ring, through the
+     * seam too, so that a simulated kernel (V.1, tests/sim/) gives the
+     * time, and learns of each socket's end, and a run repeats exactly
+     * from its seed: clock_gettime(CLOCK_MONOTONIC, now); getrandom(buffer,
+     * length, 0), which the 0.1.x loop does not call yet; and
+     * shutdown(fd, how) and close(fd) of a connection's socket, not of the
+     * ring's. Each may be NULL, as in a table of a test's own that names
+     * none of them: the kernel's own call is made then. Reached through
+     * lio_ring_clock, lio_ring_now, lio_ring_random, lio_ring_shutdown and
+     * lio_ring_close_file below. */
+    lc_sysret (*clock)(lc_timespec *now);
+    lc_sysret (*random)(void *buffer, size_t length);
+    lc_sysret (*shutdown)(int32_t fd, int32_t how);
+    lc_sysret (*close_file)(int32_t fd);
+
+    /* lio_run's wait (A.7): io_uring_enter(fd, to_submit, min_complete,
+     * flags | IORING_ENTER_EXT_ARG, arg, sizeof arg), arg a struct
+     * io_uring_getevents_arg whose ts names *timeout, a time relative to
+     * the enter: the wait for completions ends there, with -ETIME when it
+     * submitted nothing, so that a deadline costs no request of its own. A
+     * table of a test's own may name none: lio_ring_wait then calls enter
+     * instead, with min_complete 0, so that such a kernel is never waited
+     * on past a deadline. Reached through lio_ring_wait below. */
+    lc_sysret (*enter_timed)(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags,
+                             const lio_timespec *timeout);
 } lio_ring_kernel;
 
 /* The kernel's own calls */
@@ -151,6 +177,10 @@ typedef struct {
 
     /* Every io_uring_enter the ring has made */
     uint64_t enters;
+
+    /* The features io_uring_setup reported, IORING_FEAT_* (A.7: lio_run
+     * needs IORING_FEAT_EXT_ARG for its wait) */
+    uint32_t features;
 } lio_ring;
 
 /* The most the mapping of the queues may be beside its entries: the
@@ -227,6 +257,27 @@ lc_sysret lio_ring_submit(lio_ring *ring);
  * that frees what the kernel lacked can find them. */
 lc_sysret lio_ring_submit_and_wait(lio_ring *ring);
 
+/* lio_run's one entry into the kernel a pass (A.7): submit what is
+ * staged and wait for one completion, in one io_uring_enter, for at most
+ * timeout_ns, through IORING_ENTER_EXT_ARG, so that the run's nearest
+ * deadline ends the wait and costs no request; for ever with a negative
+ * timeout_ns; and, with 0, not at all, while it still submits, and runs
+ * the kernel's work held for the ring's requests (DEFER_TASKRUN), which
+ * posts their completions. It makes none when completions are waiting
+ * already and nothing is staged, and waits for nothing when they are
+ * waiting and something is staged. A timeout longer than
+ * LIO_RING_WAIT_MAX_NS waits that long, so that the kernel's sum of its
+ * clock and the timeout stays far within its range: the caller then
+ * finds its deadline still to come, and waits again. 0
+ * when it waited, the wait ran out (-ETIME), the kernel refused to submit
+ * for now (EAGAIN, EBUSY: as lio_ring_submit_and_wait, one more enter
+ * then runs the work held, so that completions that free what the kernel
+ * lacked are posted), or it made no enter; else the -errno of the enter,
+ * as -EINTR for a signal, which the caller waits out. The kernel's table
+ * must take IORING_ENTER_EXT_ARG (lio_ring_kernel). */
+#define LIO_RING_WAIT_MAX_NS (86400LL * 1000000000LL)
+lc_sysret lio_ring_wait(lio_ring *ring, int64_t timeout_ns);
+
 /* The completions waiting in the completion queue. Stops the program with
  * lc_panic when the kernel's tail says that more are waiting than the
  * queue has entries. */
@@ -251,6 +302,19 @@ bool lio_ring_deferred(const lio_ring *ring);
  * Whether none is left. An enter that fails with an error but EINTR ends
  * the runs. */
 bool lio_ring_run_deferred(lio_ring *ring, uint32_t most);
+
+/* The kernel's calls beside the ring, on the ring's kernel, or Linux's
+ * own where its table has none (lio_ring_kernel): the monotonic clock, as
+ * clock_gettime gives it, 0 or -errno; the same in ns, or 0 when it cannot
+ * be read, as lc_time_now_monotonic gives it; random bytes, getrandom's
+ * count or -errno; and shutdown(2), both ways, and close(2) of a
+ * connection's socket, whose errors the loop has no use for. A ring not
+ * set up still has its kernel, so each may be called before or after. */
+lc_sysret lio_ring_clock(const lio_ring *ring, lc_timespec *now);
+int64_t lio_ring_now(const lio_ring *ring);
+lc_sysret lio_ring_random(const lio_ring *ring, void *buffer, size_t length);
+void lio_ring_shutdown(const lio_ring *ring, int32_t fd);
+void lio_ring_close_file(const lio_ring *ring, int32_t fd);
 
 /* lightio.c's, for its tests: a loop as lio_loop_create_ex makes one, on
  * kernel, and the counts of its run's passes, of its ring's enters and of

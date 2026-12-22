@@ -1,0 +1,27 @@
+# handle-close-in-flight: A.8's rule: lio_close cancels what is in flight
+# on the handle, and the loop closes the fd only once the last completion
+# of each of those operations has been reaped (design.md, 2.5). Taken out:
+# lio_close closes the fd at once, with a read still in flight on it, as
+# a close(2) from the program would; the fd's number is then free for a
+# new file while the kernel may still take, or complete, a request that
+# names it.
+@@ src/handle.c
+<<<
+    s->state = LIO_HANDLE_CLOSING;
+===
+    lio_ring_close_file(t->ring, s->fd);   /* V.1's unfix: closed at once */
+    s->state = LIO_HANDLE_CLOSING;
+>>>
+@@ src/handle.c
+<<<
+    if (s->state == LIO_HANDLE_CLOSING && s->ops == 0) {
+        t->closing--;
+        lio_index_close(t, index);
+    }
+===
+    if (s->state == LIO_HANDLE_CLOSING && s->ops == 0) {
+        t->closing--;
+        lio_map_remove(t, s->fd);   /* V.1's unfix: its fd was closed already */
+        lio_index_free(t, index);
+    }
+>>>

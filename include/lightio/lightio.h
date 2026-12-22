@@ -363,8 +363,9 @@ int32_t lio_read(lio_stream *stream, void *buf, uint32_t count);
  * it, as for any error. */
 int32_t lio_write(lio_stream *stream, const void *buf, uint32_t count);
 
-/* Close the stream. */
-void lio_close(lio_stream *stream);
+/* Close the stream. 0.1.x's lio_close, renamed in 0.2.0, as lio_close now
+ * takes a handle (below). */
+void lio_stream_close(lio_stream *stream);
 
 /* Get the file descriptor (e.g., for logging). */
 int32_t lio_stream_fd(const lio_stream *stream);
@@ -380,5 +381,511 @@ int32_t lio_stream_fd(const lio_stream *stream);
  * than spin. The time is the sleep's bound: the loop's idle limit, which
  * is for waits for the peer, does not cut it. */
 int32_t lio_sleep(lio_stream *stream, int64_t milliseconds);
+
+/* ========================================================================
+ * Tasks and scopes: the core of 0.2.0
+ *
+ * lio_run makes a loop on the calling thread, runs a function as its first
+ * task, and returns once that task has ended. Each task is a coroutine of
+ * the loop's, with a stack of its own, and lives in a scope: a task opens
+ * a scope, spawns tasks into it, and closes it, and the close returns only
+ * once every task of the scope has ended, so no task outlives its scope,
+ * and a task may use what the task that opened its scope owns.
+ *
+ *   static void child(void *arg) { struct job *job = arg; ... }
+ *
+ *   static void program(void *arg) {
+ *       lio_scope scope;
+ *       lio_scope_open(&scope);
+ *       for (size_t i = 0; i < JOBS; i++)
+ *           if (lio_spawn(&scope, child, &jobs[i]).error) break;  // LC_ERR_AGAIN at a cap
+ *       (void)lio_scope_close(&scope, lio_after_ms(5000));
+ *   }
+ *
+ *   lio_options options = lio_options_default();
+ *   return lio_run(&options, program, NULL).error ? 1 : 0;
+ *
+ * The tasks of a loop run one at a time, on the loop's thread, each until
+ * it waits: in lio_yield, lio_scope_close or lio_sleep_until in this
+ * release, each with a deadline but lio_yield. A pass of the
+ * loop runs each task that was ready as the pass began once, so a task
+ * that never waits holds the others back by one turn of the loop, not for
+ * ever; a pass's cost does not depend on how many tasks wait.
+ *
+ * Misuse stops the program, as with the loop above: a call that only a
+ * mistake of the program can make ends the process with lc_panic, in every
+ * build, as each call says. Tasks are not pre-empted: a task that never
+ * calls lio_yield, nor any call that waits, holds its loop's thread.
+ *
+ * The 0.1.x loop above (lio_loop_*, lio_tcp_serve and the calls on a
+ * stream) goes on as it was, alongside; its handlers are not tasks, and
+ * the calls of this part panic in them, as outside any task.
+ * ======================================================================== */
+
+/* A deadline: an absolute time on CLOCK_MONOTONIC, in nanoseconds, in a
+ * struct so that no plain integer passes for one. */
+typedef struct {
+    int64_t ns;
+} lio_deadline;
+
+/* The deadline that never comes, which a caller writes to wait for as
+ * long as it takes. */
+#define LIO_NO_DEADLINE ((lio_deadline){ INT64_MAX })
+
+/* The monotonic clock now, as a deadline: one that has just passed.
+ * Outside a run, 0 if the clock cannot be read, as under a seccomp filter
+ * that refuses clock_gettime: a deadline long passed. Inside one, the
+ * clock was readable as the run began (lio_run), and one that cannot be
+ * read any more stops the program, as no deadline could be kept. */
+lio_deadline lio_now(void);
+
+/* lio_now() and `milliseconds` more, saturating: a time past the clock's
+ * range gives LIO_NO_DEADLINE, and one before 0 gives 0, a deadline long
+ * passed. A negative count gives a deadline in the past. */
+lio_deadline lio_after_ms(int64_t milliseconds);
+
+/* As lio_after_ms, in nanoseconds. */
+lio_deadline lio_after_ns(int64_t nanoseconds);
+
+/* The classes of a task's stack: the usable bytes of each, each above a
+ * guard of LIO_STACK_GUARD bytes that no access may touch, so that an
+ * overflow faults with SIGSEGV where it starts, instead of writing below
+ * the stack. A stack of a class is mapped as its task is spawned, and
+ * unmapped as it ends. */
+#define LIO_STACK_16K    (16u * 1024)
+#define LIO_STACK_64K    (64u * 1024)
+#define LIO_STACK_256K   (256u * 1024)
+#define LIO_STACK_1M     (1024u * 1024)
+#define LIO_STACK_GUARD  (64u * 1024)
+
+/* The defaults of lio_options, and the ranges of its fields (A.10; those
+ * of max_handles are with the handles, below, and those of idle_ms are the
+ * idle limit's, above) */
+#define LIO_MAX_TASKS_DEFAULT        2048u
+#define LIO_MAX_TASKS_LIMIT          32767u
+#define LIO_MAX_STACK_BYTES_DEFAULT  (128ull * 1024 * 1024)
+#define LIO_MAX_STACK_BYTES_LIMIT    ((uint64_t)LIO_MAX_TASKS_LIMIT * LIO_STACK_1M)
+#define LIO_DEFAULT_STACK_DEFAULT    LIO_STACK_64K
+#define LIO_MAX_CONNECTIONS_DEFAULT  1024u
+#define LIO_MAX_CONNECTIONS_LIMIT    LIO_MAX_HANDLES_LIMIT
+#define LIO_MAX_PER_PEER_DEFAULT     64u
+#define LIO_MAX_PER_PEER_LIMIT       LIO_MAX_HANDLES_LIMIT
+#define LIO_BUFFERS_DEFAULT          1024u
+#define LIO_BUFFERS_LIMIT            32768u
+#define LIO_BUFFER_SIZE_DEFAULT      (16u * 1024)
+#define LIO_BUFFER_SIZE_LIMIT        (1024u * 1024)
+#define LIO_KERNEL_WORKERS_DEFAULT   4u
+#define LIO_KERNEL_WORKERS_LIMIT     1024u
+#define LIO_GRACE_MS_DEFAULT         250
+#define LIO_GRACE_MS_LIMIT           LIO_IDLE_LIMIT_MAX_MS
+#define LIO_STOP_MS_DEFAULT          1000
+#define LIO_STOP_MS_LIMIT            LIO_IDLE_LIMIT_MAX_MS
+
+/* What a run may take: every cap of design.md's rule 6, and the bounds of
+ * its waits. Each field has a default (lio_options_default) and a range;
+ * a field of 0, or one out of its range, makes lio_run fail with
+ * LC_ERR_INVAL before it makes anything. A cap of 0 is never "no limit":
+ * only the idle limit can be turned off, by name. Each cap has an upper
+ * bound too, past which it could never be met, or the memory it sizes
+ * would be more than any loop needs, so that no sum or product of caps
+ * the run makes can wrap. lio_caps_met (below) counts how often each was
+ * met.
+ *   - max_tasks: the tasks alive at once, the first one included, 1 to
+ *     LIO_MAX_TASKS_LIMIT, 32,767; 2,048 by default. At the cap, lio_spawn
+ *     gives LC_ERR_AGAIN. It is the cap on operations in flight too, as a
+ *     task waits on one operation at a time: the run's table of operations
+ *     has a record for each task's, and one for the loop's own, and its
+ *     ring's completion queue has room for each of those and a cancel of
+ *     each, so that it cannot overflow (design.md, 6.4). The limit is
+ *     Linux's: its largest completion queue, 65,536 entries, holds that for
+ *     32,768 records. The run allocates, as it begins, under 300 bytes a
+ *     task for its tables (the task's record, its place among the timers,
+ *     its operation's record), and maps 32 to 64 bytes a task for the
+ *     completion queue.
+ *   - max_stack_bytes: the usable bytes of the stacks of the tasks alive
+ *     at once, together, by their classes, 1 to LIO_MAX_STACK_BYTES_LIMIT,
+ *     the most tasks with the largest class each; 128 MiB by default. The
+ *     guards are not counted. At the cap, lio_spawn gives LC_ERR_AGAIN.
+ *   - default_stack: the class of lio_spawn's stacks, and of the first
+ *     task's: one of LIO_STACK_16K, _64K, _256K and _1M; 64 KiB by
+ *     default.
+ *   - max_handles: the handles open at once, those a close still holds
+ *     included, 1 to LIO_MAX_HANDLES_LIMIT; 4,096 by default. At the cap,
+ *     lio_adopt gives LC_ERR_MFILE. Its table is allocated as the run
+ *     begins: 32 bytes a handle, and 8 to 16 more for its map of fds.
+ *   - max_connections: the connections of the run at once, 1 to
+ *     LIO_MAX_CONNECTIONS_LIMIT, 1,024 by default; max_per_peer: those of
+ *     one peer, 1 to LIO_MAX_PER_PEER_LIMIT, 64 by default. Each limit is
+ *     max_handles': a connection is a handle, which max_handles holds too,
+ *     so that a max_connections above it is met at max_handles, and a
+ *     max_per_peer above max_connections at max_connections. The network
+ *     (lightio 0.3.0) keeps them: at the first, a listener waits; at the
+ *     second, that peer is refused.
+ *   - buffers and buffer_size: the buffers the run lends to receives, 1 to
+ *     LIO_BUFFERS_LIMIT, 32,768, the most a ring of provided buffers holds;
+ *     and the bytes of each, 1 to LIO_BUFFER_SIZE_LIMIT, 1 MiB; 1,024 of
+ *     16 KiB by default. At the first, a receive waits, within its
+ *     deadline. Kept from lightio 0.5.0, which lends them.
+ *   - kernel_workers: the threads the kernel may run for the ring's
+ *     requests that block, 1 to LIO_KERNEL_WORKERS_LIMIT, 1,024; 4 by
+ *     default. At the cap, the kernel queues them. Kept from lightio 0.4.0,
+ *     whose files are such requests.
+ *   - idle_ms: the idle limit of the run's waits for a peer, as the 0.1.x
+ *     loop's (lio_loop_set_idle_limit): 1 to LIO_IDLE_LIMIT_MAX_MS, or
+ *     LIO_NO_IDLE_LIMIT, which turns it off; 30 s by default. Such a wait
+ *     past it gives LC_ERR_TIMEDOUT. Kept from lightio 0.3.0, whose
+ *     streams wait for peers.
+ *   - grace_ms: how long a cancelled task's waits may still run once it
+ *     asks for its grace, 1 to LIO_GRACE_MS_LIMIT; 250 ms by default.
+ *   - stop_ms: how long the end of a run waits for its tasks to end once
+ *     it has cancelled them, before it gives them up, 1 to
+ *     LIO_STOP_MS_LIMIT; 1 s by default. Both are kept by the cancellation
+ *     of tasks and the end of a run (A.6).
+ *   - modules: the I/O modules the run's ring serves, whose opcodes alone
+ *     it allows beside the core's (design.md, 7.4): none in this release,
+ *     so 0, the default, the core alone; a bit lightio does not know gives
+ *     LC_ERR_INVAL.
+ * A program starts from lio_options_default() and changes what it needs,
+ * so that a field a later release adds gets its default. */
+typedef struct {
+    uint32_t max_tasks;
+    uint32_t default_stack;
+    uint64_t max_stack_bytes;
+    uint32_t max_handles;
+    uint32_t max_connections;
+    uint32_t max_per_peer;
+    uint32_t buffers;
+    uint32_t buffer_size;
+    uint32_t kernel_workers;
+    int64_t  idle_ms;
+    int64_t  grace_ms;
+    int64_t  stop_ms;
+    uint32_t modules;
+} lio_options;
+
+/* The defaults above. */
+lio_options lio_options_default(void);
+
+/* A task's function, which it runs with the argument it was spawned with;
+ * the task ends as it returns. */
+typedef void (*lio_task_fn)(void *arg);
+
+/* Make a loop on the calling thread, with `options`, or the defaults for
+ * NULL, run main(arg) as its first task, with a stack of the default
+ * class, and return once that task has ended; every other task has ended
+ * by then, as a task ends only once each scope it opened has closed. Or
+ * return once the run's end has given up the tasks still alive, as when
+ * io_uring fails ("Cancellation and the end of a run", below).
+ * Everything the loop made, its ring, its tables and its stacks, is gone
+ * as it returns, but what a task given up holds.
+ *
+ * The loop runs on an io_uring ring of its own, set up and restricted as
+ * the 0.1.x loop's (lio_loop_create), to the opcodes the core may submit,
+ * a cancel and a read, and enabled by this thread.
+ *
+ * .error is 0 once main has ended; LC_ERR_INVAL for an option of 0 or out
+ * of its range, or a NULL main; LC_ERR_NOMEM where the loop's tables or
+ * its ring's queues, which its options size (lio_options), cannot be
+ * allocated, before main runs and with nothing of the loop left; an
+ * errno of the ring's set-up, restrictions or check, as
+ * lio_loop_create_ex lists them (LC_ERR_NOSYS or LC_ERR_PERM where
+ * io_uring is not there or not allowed, LC_ERR_OPNOTSUPP where it lacks
+ * what the ring needs, as a wait bounded by a deadline,
+ * IORING_FEAT_EXT_ARG of Linux 5.11); the errno of clock_gettime where
+ * the monotonic clock cannot be read, as no deadline could be kept;
+ * LC_ERR_AGAIN, or mmap's errno, where main's stack cannot be had, or
+ * where lightio's TLS key could not be made; or the errno of an
+ * io_uring_enter that failed with an error no wait can pass, as EBADF,
+ * which ended the run. .value is the count of the tasks
+ * given up as the run ended, 0 when every task ended. When it is not 0,
+ * memory the program gave those tasks may still be written by the kernel,
+ * and the program should exit rather than reuse it.
+ *
+ * Several threads may each run a loop of their own at once. A call from
+ * inside a task, of this loop or another, is refused with lc_panic: it
+ * would hold every other task of the calling task's loop until it
+ * returned. A handler of the 0.1.x loop may run one, as it may run a loop
+ * of its own. */
+[[nodiscard]] lc_result lio_run(const lio_options *options, lio_task_fn main, void *arg);
+
+/* A scope: the tasks spawned into it, which its close waits for. It is
+ * opened, used and closed by the task whose frame holds it, as a local
+ * variable, and must not be copied or moved. */
+typedef struct {
+    uint64_t opaque[4];
+} lio_scope;
+
+/* Open `scope` in the calling task. Scopes a task opens close in the
+ * reverse order, each by lio_scope_close, before the task ends. A scope
+ * opened by a task that is cancelled starts cancelled: a spawn into it
+ * gives LC_ERR_CANCELED.
+ *
+ * Panics (lc_panic, naming the call): outside a task of the running loop,
+ * as from another thread, from a signal handler that interrupts the
+ * loop's own code, or after the run; with a scope that is open already. */
+void lio_scope_open(lio_scope *scope);
+
+/* Spawn a task that runs fn(arg), in `scope`, with a stack of the run's
+ * default class. It runs from the next pass of the loop, after the caller
+ * waits; the caller goes on at once. Any task of the loop may spawn into
+ * an open scope it can reach. .value is 0.
+ *
+ * .error: 0; LC_ERR_AGAIN at the run's max_tasks, or where the stack would
+ * take the stacks past max_stack_bytes: nothing is made, and a later spawn
+ * succeeds once tasks have ended; LC_ERR_CANCELED into a scope being closed
+ * or cancelled; LC_ERR_INVAL for a NULL fn; mmap's or mprotect's errno
+ * where the stack cannot be mapped.
+ *
+ * Panics: outside a task of the running loop, as lio_scope_open; with a
+ * scope that is not open, never opened or closed already, or that is
+ * another loop's, as its own check word shows. */
+[[nodiscard]] lc_result lio_spawn(lio_scope *scope, lio_task_fn fn, void *arg);
+
+/* As lio_spawn, with a stack of the smallest class that holds `stack`
+ * usable bytes: 16 KiB, 64 KiB, 256 KiB or 1 MiB. A `stack` of 0 or more
+ * than 1 MiB gives LC_ERR_INVAL, and nothing is made. */
+[[nodiscard]] lc_result lio_spawn_sized(lio_scope *scope, lio_task_fn fn, void *arg, size_t stack);
+
+/* Cancel the tasks of `scope` now, and those of each scope they opened,
+ * and so on down: each is marked cancelled, and the wait it is in ends
+ * with LC_ERR_CANCELED, once what it waited for in the kernel has been
+ * cancelled and reaped; its later waits, and its lio_yield, give
+ * LC_ERR_CANCELED at once, but within its grace (lio_grace, below). A
+ * cancelled task is not stopped: it resumes, releases what it holds, and
+ * ends as its function returns, which it should do soon. A spawn into
+ * the scope, or into a scope a cancelled task opens, gives LC_ERR_CANCELED
+ * from then on. Cancelling a scope again does nothing more.
+ *
+ * Panics: as lio_spawn's. */
+void lio_scope_cancel(lio_scope *scope);
+
+/* Close `scope`, the scope the calling task opened last of those it still
+ * has open: wait for its tasks to end until `by`, then cancel those still
+ * alive, as lio_scope_cancel does, and wait for them to end, for as long as
+ * they take. It returns only once no task of the scope is left, and the
+ * scope is closed: it may then go out of scope, or be opened again. No
+ * spawn into it succeeds once its close has begun.
+ *
+ * .value is how many of its tasks were cancelled, by this close, by
+ * lio_scope_cancel, or as their scope's opener was cancelled. .error is 0,
+ * or LC_ERR_CANCELED when any was, or when the calling task itself is
+ * cancelled (it still waited for them all).
+ *
+ * Panics: outside a task of the running loop; with a scope that is not
+ * open, as lio_spawn's; with a scope another task opened; with a scope
+ * that is not the last its opener opened of those still open. */
+[[nodiscard]] lc_result lio_scope_close(lio_scope *scope, lio_deadline by);
+
+/* Let every other task that is ready run, once each, and go on: the
+ * calling task runs again in the next pass of the loop. 0, or
+ * LC_ERR_CANCELED, once the calling task is cancelled, outside its grace;
+ * it lets the others run either way, so that a task that loops on it
+ * holds no one back, and the run's end can give it up.
+ *
+ * Panics: outside a task of the running loop. */
+[[nodiscard]] lc_result lio_yield(void);
+
+/* ========================================================================
+ * Deadlines and timers (0.2.0)
+ *
+ * Every wait of a task takes an absolute deadline on the monotonic clock.
+ * The loop keeps the deadlines of the tasks that wait in one heap, and
+ * gives the kernel only the nearest, as the timeout of the wait it makes
+ * when no task is ready: a deadline costs no operation of its own. A
+ * deadline never fires before its time, and those that pass fire in their
+ * order, the nearest first; one that passes ends the wait it bounds: a
+ * sleep's, at once; an operation's by cancelling it, the wait then giving
+ * one result, the operation's own when it completed first.
+ * ======================================================================== */
+
+/* Wait until `by`: a wait with nothing but a deadline, which submits
+ * nothing to the kernel. The other ready tasks run meanwhile, and the
+ * loop waits in the kernel when none is. .error is 0 once the monotonic
+ * clock is at or past `by`, at once, without letting another task run, for
+ * a deadline that has passed already; LC_ERR_CANCELED when the calling task
+ * is cancelled before, at once when it was already, but within its grace,
+ * which bounds the sleep. LIO_NO_DEADLINE waits
+ * until the task is cancelled; a loop whose tasks all wait so, with
+ * nothing else to wait for, stops the program, as nothing could ever wake
+ * one. .value is 0.
+ *
+ * Panics: outside a task of the running loop, as lio_yield. */
+[[nodiscard]] lc_result lio_sleep_until(lio_deadline by);
+
+/* ========================================================================
+ * Cancellation and the end of a run (0.2.0)
+ *
+ * A cancel, of a task's scope (lio_scope_cancel, or lio_scope_close at its
+ * deadline) or of every task as the run ends, ends the wait each task it
+ * reaches is in: lio_sleep_until at once; a wait on the kernel, as on a
+ * handle, once its operation has been cancelled and both its completion
+ * and the cancel's have been reaped, so that the kernel holds nothing of
+ * the task's any more, with LC_ERR_CANCELED and nothing moved, or with
+ * what the operation gave when it completed first, as the count of the
+ * bytes it moved; lio_scope_close goes on waiting, as the cancel reached
+ * the scope's tasks too. The task then resumes, releases what it holds,
+ * its locks, its memory and its handles, and returns. From then on each
+ * of its waits fails at once with LC_ERR_CANCELED, as lio_yield gives it,
+ * but within the grace it may ask for, below.
+ *
+ * The end of a run is the same cancel, of every task. A run ends so when
+ * io_uring_enter fails with an error that no wait can pass, as EBADF. It
+ * waits for its tasks to end, for a second at most, then gives up those
+ * left: a task given up is never resumed; its stack stays mapped, and
+ * whatever the kernel may still be doing with memory of its, as a
+ * receive into a buffer, or with the fd of a handle, is left as it is,
+ * nothing of it freed or closed, for the life of the process (rule 2),
+ * but for a shutdown(2) of such a handle's socket, which ends a receive
+ * or a send there and shows its peer the end. A ring that failed can
+ * wait for nothing and reap nothing any more: each sleep ends at once with
+ * LC_ERR_CANCELED, one in a grace too, and the tasks that wait on the
+ * kernel are given up at once, once those that can still run have ended.
+ * lio_run returns how many tasks it gave up, in .value.
+ * ======================================================================== */
+
+/* Ask, once, for the calling task's grace: when it is cancelled, its waits
+ * run again for lio_options' grace_ms from now (250 ms by default), each
+ * until the earlier of its own deadline and the grace's end, which ends it
+ * with LC_ERR_CANCELED, as a cancel would, so that it can send a last
+ * message, or take a last reply, before it ends. .error: 0 once granted, and for a task that is not
+ * cancelled, for which it does nothing; LC_ERR_CANCELED when asked again,
+ * or once the run's io_uring has failed, where no wait can run. .value is 0.
+ *
+ * Panics: outside a task of the running loop, as lio_yield. */
+[[nodiscard]] lc_result lio_grace(void);
+
+/* ========================================================================
+ * Handles: the sockets and files of a run
+ *
+ * A socket or a file of a run is a lio_handle, not an fd: an index into
+ * the run's table of handles and a generation, which changes as the handle
+ * is closed or released. A call given a handle that is not open, as one
+ * closed or released already, one of another run or loop, a zeroed one, or
+ * any other 64 bits the run did not give, gives LC_ERR_BADF and does
+ * nothing else: a stale handle is an error, never another file. Each
+ * index's generation starts at random in each run, from getrandom (40 bits
+ * of it), so that a handle of another run matches one of this run with
+ * odds of 2^-40 at most; lio_run so needs getrandom, and fails with its
+ * errno where it is refused. The all-zero handle is never given.
+ *
+ * The run owns the fd of each handle it gives: lio_close closes it, and so
+ * does the run's end, for each handle still open; lio_release gives it
+ * back. A handle is of one run, and does not cross into another; a program
+ * that moves an fd between loops releases it from one and adopts it into
+ * the other.
+ *
+ * Closing a handle never lets the fd's number reach a new file while an
+ * operation of the kernel's still names it: lio_close cancels what is in
+ * flight on the handle, and the loop closes the fd only once the last of
+ * those operations' completions has been reaped. In this release no public
+ * call waits on a handle yet: the network's and the files' calls (lightio
+ * 0.3.0 and 0.4.0) and lio_ready (0.6.0) take one, each with LC_ERR_BADF
+ * as above.
+ *
+ * Each call below is made from a task of the running loop, as lio_spawn
+ * is, and panics (lc_panic, naming the call) elsewhere: from another
+ * thread, from a signal handler that interrupts the loop's own code, or
+ * after the run.
+ * ======================================================================== */
+
+/* A handle: 64 bits that only lightio reads. Compare two by their bits. */
+typedef struct {
+    uint64_t bits;
+} lio_handle;
+
+/* A handle, or the error that kept one from being given: .error 0 and
+ * .value the handle, or .error an errno and .value the all-zero handle. */
+typedef struct {
+    lio_handle value;
+    int32_t    error;
+} lio_handle_result;
+
+/* The default of lio_options' max_handles, and its largest */
+#define LIO_MAX_HANDLES_DEFAULT  4096u
+#define LIO_MAX_HANDLES_LIMIT    ((1u << 24) - 1)
+
+/* Adopt `fd`, an fd of the program's that is open, as a handle of the
+ * running loop, which owns it from then on: the loop closes it at
+ * lio_close, or as the run ends, unless lio_release gives it back first.
+ * The fd's flags, as O_NONBLOCK and FD_CLOEXEC, are kept as they are.
+ *
+ * .error: 0, with the handle in .value; LC_ERR_BADF for an fd that is
+ * negative or not open; LC_ERR_EXIST for an fd the loop holds already,
+ * under a handle open or one whose close waits for what is in flight, or
+ * the loop's own ring: two handles never name one fd; LC_ERR_MFILE at the
+ * run's max_handles, which a close or a release makes room under, once
+ * what was in flight on the handle has completed. Nothing is changed on
+ * an error. A loop cannot tell an fd of another loop's on the same
+ * thread or another: a program adopts an fd into one loop at a time. */
+[[nodiscard]] lio_handle_result lio_adopt(int32_t fd);
+
+/* Give the fd of `handle` back to the program, which owns it again: .value
+ * is the fd, and the handle is closed for every call after, as by
+ * lio_close, but the fd stays open. .error: 0; LC_ERR_BADF for a handle
+ * that is not open; LC_ERR_BUSY while an operation is in flight on the
+ * handle, as another task waits on it, and nothing is changed: a release
+ * does not wait, and lio_close is the call that ends what is in flight. */
+[[nodiscard]] lc_result lio_release(lio_handle handle);
+
+/* Close `handle`. From now on every call with it gives LC_ERR_BADF. What
+ * is in flight on it, as another task's wait, is cancelled with
+ * IORING_OP_ASYNC_CANCEL, as a deadline cancels it, and each wait the
+ * cancel cuts then ends with LC_ERR_BADF, with nothing moved, once the
+ * kernel has completed its operation; one whose operation completed on its
+ * own first gives what the kernel gave, and one whose deadline or scope's
+ * cancel came first gives LC_ERR_TIMEDOUT or LC_ERR_CANCELED: one result
+ * each. The loop closes the fd once the last of those completions has been
+ * reaped, never before, so that no operation can reach another file that
+ * takes the fd's number. lio_close does not wait for that: it returns at
+ * once, and the fd may be closed after it has returned; close(2)'s own
+ * error is not reported. The handle's place in the table is taken again
+ * only once its fd is closed. .error: 0, or LC_ERR_BADF for a handle that
+ * is not open, as one closed already. */
+[[nodiscard]] lc_result lio_close(lio_handle handle);
+
+/* ========================================================================
+ * Limits (A.10)
+ *
+ * Every cap of a run is a field of lio_options (above), and each has a
+ * counter of how often it was met, which a program reads with
+ * lio_caps_met to export, as to a metrics endpoint of its own.
+ * ======================================================================== */
+
+/* How often each cap of the running loop was met, since its run began:
+ *   - tasks: spawns refused with LC_ERR_AGAIN at max_tasks;
+ *   - stack_bytes: spawns refused with LC_ERR_AGAIN at max_stack_bytes,
+ *     with fewer than max_tasks alive;
+ *   - operations: the times a task's operation took the operations of
+ *     tasks in flight to max_tasks, each task waiting on the kernel at
+ *     once. Nothing is refused there: no task can ask for a second (a
+ *     panic), and a task more is refused at max_tasks (tasks);
+ *   - handles: adopts refused with LC_ERR_MFILE at max_handles;
+ *   - connections, per_peer: accepts held back at max_connections, and
+ *     connections refused at max_per_peer (lightio 0.3.0);
+ *   - buffers: receives that waited for a buffer (lightio 0.5.0);
+ *   - idle: waits for a peer that the idle limit ended (lightio 0.3.0);
+ *   - grace: waits that the end of a cancelled task's grace ended.
+ * A count of a call this release lacks stays 0. Each only grows during a
+ * run, and a run starts from 0. kernel_workers has no count, as the kernel
+ * queues requests past its cap without telling the ring; nor has stop_ms,
+ * which a run meets once at most, as it ends, and lio_run's .value then
+ * says how many tasks it gave up. */
+typedef struct {
+    uint64_t tasks;
+    uint64_t stack_bytes;
+    uint64_t operations;
+    uint64_t handles;
+    uint64_t connections;
+    uint64_t per_peer;
+    uint64_t buffers;
+    uint64_t idle;
+    uint64_t grace;
+} lio_caps;
+
+/* The counts of the running loop's caps, as above: a copy, which costs no
+ * system call, so a task may read them as often as it likes.
+ *
+ * Panics: outside a task of the running loop, as lio_spawn. */
+lio_caps lio_caps_met(void);
 
 #endif /* LIGHTIO_H */

@@ -9,6 +9,9 @@
 #   ./configure ubsan        — undefined behavior traps, debug symbols
 #   ./configure faultinject  — lightc's system call fault injection, which
 #                              the regress programs' fault-rule tests need
+#   ./configure hosted       — the hosted lane: the loop on a simulated
+#                              kernel, with clang, ASan and UBSan (see "The
+#                              hosted lane" below)
 #   ./configure clean        — remove build artifacts, the submodule's too
 # A mode may be given --pie or --no-pie, before or after it, as lightc's
 # configure takes them: --pie links every program as a static PIE, and
@@ -30,6 +33,14 @@
 #   ninja bench              — run the benchmark, bench/bench_echo.c: an
 #                              echo server on lightio and its client, on
 #                              two CPUs; see the program's comment
+# and after ./configure hosted:
+#   ninja                    — build the simulation, build/sim/lio_sim,
+#                              and one for each fix of tests/sim/proofs
+#                              taken out
+#   ninja hosted-test        — run tests/sim/run.sh: a run repeats from its
+#                              seed, the loop passes a sweep of seeds, and
+#                              each defect of tests/sim/proofs is found
+#                              once its fix is taken out
 #
 # The modes are lightc's. Each builds freestanding programs on lightc, as
 # lightc builds its own. lightio runs on io_uring: where the kernel gives
@@ -99,10 +110,10 @@ if [ "$MODE" = clean ]; then
 fi
 
 case "$MODE" in
-    debug|release|tiny|ubsan|faultinject) ;;
+    debug|release|tiny|ubsan|faultinject|hosted) ;;
     *)
         echo "Unknown mode: $MODE"
-        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|clean] [--pie|--no-pie]"
+        echo "Usage: $0 [debug|release|tiny|ubsan|faultinject|hosted|clean] [--pie|--no-pie]"
         exit 1
         ;;
 esac
@@ -212,6 +223,191 @@ if printf 'int x;\n' | $CC -Werror -Wgnu-auto-type -c -x c - -o /dev/null >/dev/
 fi
 
 mkdir -p "$BUILDDIR"
+
+# --- The hosted lane: ./configure hosted ---
+
+# The hosted mode writes a build.ninja of its own here and stops, as it
+# shares no object, flag or target with the others: the loop, src/*.c as
+# they are, run by tests/sim/lio_sim.c over the simulated kernel of
+# tests/sim/sim.c, which stands under the ring's seam (src/ring.h's
+# lio_ring_kernel) in place of Linux, driven by a seed. It is built with
+# clang against the C library, under ASan and UBSan with every check fatal
+# (-fno-sanitize-recover=all), as lightc's and lightdata's hosted lanes
+# build their own, so that a buffer freed or unmapped too early, into
+# which the simulated kernel writes as late as Linux may, is a report.
+#
+# lightc's part is what the loop calls of it: its src/event.c,
+# src/socket.c, src/string.c, src/time.c and src/format.c, compiled with
+# the lane's flags and none of CFLAGS; its tests/fuzz/shim.c, which maps
+# lc_heap_* to malloc and lc_syscall0 to lc_syscall6 to syscall(2); and
+# its arch/<arch>/coroutine.S, assembled with lc_coroutine_switch renamed,
+# as tests/sim/shim.c wraps it, to announce each switch's stack to ASan
+# (__sanitizer_start_switch_fiber and __sanitizer_finish_switch_fiber),
+# and gives what needs lightc's own start: TLS keys, lc_call_once, the
+# coroutine stacks and lc_panic_at. The simulation's sources include the
+# C library's headers, then lightc's, which define some of the same names
+# as macros: they take lightc's headers with -isystem, so that those
+# redefinitions say nothing; the loop's take them as in every mode, with
+# -I. ASan's fake stacks are off
+# (-fsanitize-address-use-after-return=never): a handler's buffer must be
+# on its coroutine's stack, so that the stack's end, as the loop unmaps
+# it, ends the buffer too. The link defines lightc's ABI tag, as no
+# liblightc.a is linked.
+#
+# Each line of tests/sim/proofs names a past defect, whose fix
+# tests/sim/unfix/<id>.unfix takes out of a copy of src/*.c, made by
+# tests/sim/unfix.py (python3) in build/sim/unfix/<id>/, and a seed from
+# which the simulation finds it; each copy is built as the loop is, into
+# build/sim/unfix/<id>/lio_sim. ninja hosted-test runs tests/sim/run.sh.
+if [ "$MODE" = hosted ]; then
+    HOSTED_CC=""
+    probe_dir="$BUILDDIR/hosted-probe"
+    mkdir -p "$probe_dir"
+    printf '%s\n' '#include <sanitizer/common_interface_defs.h>' \
+        'int main(void) { __sanitizer_finish_switch_fiber(0, 0, 0); return 0; }' > "$probe_dir/probe.c"
+    for try in "$CC" clang; do
+        if $try -fsanitize=address,undefined -fsanitize-address-use-after-return=never \
+               "$probe_dir/probe.c" -o "$probe_dir/probe" >/dev/null 2>&1; then
+            HOSTED_CC=$try
+            break
+        fi
+    done
+    rm -rf "$probe_dir"
+    if [ -z "$HOSTED_CC" ]; then
+        echo "The hosted mode needs clang with ASan and UBSan, and neither $CC nor clang links"
+        echo "a program with -fsanitize=address,undefined. On Ubuntu, install clang and its"
+        echo "runtime, as in: apt-get install clang libclang-rt-18-dev"
+        exit 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "The hosted mode needs python3, which tests/sim/unfix.py runs on"
+        exit 1
+    fi
+    if $HOSTED_CC -std=c23 -x c -E /dev/null >/dev/null 2>&1; then
+        HOSTED_CSTD="-std=c23"
+    else
+        HOSTED_CSTD="-std=c2x"
+    fi
+    HOSTED_SAN="-fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
+    HOSTED_CFLAGS="$HOSTED_CSTD -O1 -g -fno-omit-frame-pointer $HOSTED_SAN"
+    # lightc's ABI tag, lc_abi_MAJOR_MINOR, of its version.
+    HOSTED_ABI_TAG=lc_abi_$(printf '%s' "${LIGHTC_VERSION%.*}" | tr . _)
+
+    # The loop's sources: every src/*.c, as the library is.
+    HOSTED_SOURCES=""
+    for source in src/*.c; do
+        HOSTED_SOURCES="$HOSTED_SOURCES $(basename "$source" .c)"
+    done
+    HOSTED_EDGES=""
+    HOSTED_LOOP=""
+    for name in $HOSTED_SOURCES; do
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/sim/loop/$name.o: hosted_cc src/$name.c
+"
+        HOSTED_LOOP="$HOSTED_LOOP \$builddir/sim/loop/$name.o"
+    done
+    # The simulation, and lightc's part.
+    HOSTED_SIM=""
+    for name in sim shim lio_sim; do
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/sim/obj/$name.o: hosted_cc tests/sim/$name.c
+  cflags = \$sim_cflags
+"
+        HOSTED_SIM="$HOSTED_SIM \$builddir/sim/obj/$name.o"
+    done
+    for source in src/event.c src/socket.c src/string.c src/time.c src/format.c tests/fuzz/shim.c; do
+        if [ ! -f "$LIGHTC/$source" ]; then
+            echo "The hosted mode needs lightc's $source, and $LIGHTC has none"
+            exit 1
+        fi
+        object=lightc-$(basename "$(dirname "$source")")-$(basename "$source" .c).o
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/sim/obj/$object: hosted_cc $LIGHTC/$source
+  cflags = \$lightc_cflags
+"
+        HOSTED_SIM="$HOSTED_SIM \$builddir/sim/obj/$object"
+    done
+    HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/sim/obj/lightc-coroutine.o: hosted_as $LIGHTC/arch/$ARCH/coroutine.S
+"
+    HOSTED_SIM="$HOSTED_SIM \$builddir/sim/obj/lightc-coroutine.o"
+    HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/sim/lio_sim: hosted_link$HOSTED_LOOP$HOSTED_SIM
+"
+    HOSTED_PROGRAMS="\$builddir/sim/lio_sim"
+
+    # One program for each proof: the loop with its fix taken out.
+    if [ ! -f tests/sim/proofs ]; then
+        echo "configure: there is no tests/sim/proofs"
+        exit 1
+    fi
+    for id in $(awk '$1 !~ /^#/ && NF >= 3 { print $1 }' tests/sim/proofs); do
+        case "$id" in
+            *[!A-Za-z0-9-]*) echo "configure: tests/sim/proofs: an id has only letters, digits and dashes, not $id"; exit 1 ;;
+        esac
+        if [ ! -f "tests/sim/unfix/$id.unfix" ]; then
+            echo "configure: tests/sim/proofs names $id, and there is no tests/sim/unfix/$id.unfix"
+            exit 1
+        fi
+        copies=""
+        objects=""
+        for name in $HOSTED_SOURCES; do
+            copies="$copies \$builddir/sim/unfix/$id/$name.c"
+            objects="$objects \$builddir/sim/unfix/$id/$name.o"
+        done
+        HOSTED_EDGES="${HOSTED_EDGES}build$copies: unfix tests/sim/unfix/$id.unfix | tests/sim/unfix.py$(for name in $HOSTED_SOURCES; do printf ' src/%s.c' "$name"; done)
+  dir = \$builddir/sim/unfix/$id
+"
+        for name in $HOSTED_SOURCES; do
+            HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/sim/unfix/$id/$name.o: hosted_cc \$builddir/sim/unfix/$id/$name.c
+  cflags = \$cflags -Isrc
+"
+        done
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/sim/unfix/$id/lio_sim: hosted_link$objects$HOSTED_SIM
+"
+        HOSTED_PROGRAMS="$HOSTED_PROGRAMS \$builddir/sim/unfix/$id/lio_sim"
+    done
+
+    cat > build.ninja <<HOSTED_EOF
+# lightio ${VERSION} — hosted lane, generated by ./configure hosted. Do not edit.
+ninja_required_version = 1.3
+builddir = ${BUILDDIR}
+
+cc = ${HOSTED_CC}
+cflags = ${HOSTED_CFLAGS} ${WARN} -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+sim_cflags = ${HOSTED_CFLAGS} ${WARN} -Iinclude -isystem ${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+lightc_cflags = ${HOSTED_CFLAGS} -I${LIGHTC}/include
+ldflags = ${HOSTED_SAN} -Wl,--defsym=${HOSTED_ABI_TAG}=0${LDFLAGS:+ ${LDFLAGS}}
+
+rule hosted_cc
+  command = \$cc -MMD -MF \$out.d \$cflags -c \$in -o \$out
+  depfile = \$out.d
+  deps = gcc
+  description = CC \$out
+
+rule hosted_as
+  command = \$cc -Dlc_coroutine_switch=lio_sim_raw_switch -c \$in -o \$out
+  description = AS \$out
+
+rule hosted_link
+  command = \$cc \$in \$ldflags -o \$out
+  description = LINK \$out
+
+rule unfix
+  command = python3 tests/sim/unfix.py \$in src \$dir
+  description = UNFIX \$in
+
+rule hosted_run
+  command = sh tests/sim/run.sh \$builddir/sim
+  pool = console
+  description = TEST the simulated kernel
+
+${HOSTED_EDGES}
+
+build hosted-test: hosted_run | ${HOSTED_PROGRAMS} tests/sim/run.sh tests/sim/proofs
+
+default ${HOSTED_PROGRAMS}
+HOSTED_EOF
+    echo "Configured: hosted, the simulated kernel (cc=${HOSTED_CC}, arch=${ARCH}, lightc=${LIGHTC} ${LIGHTC_VERSION})"
+    echo "  ninja              — build build/sim/lio_sim and the proofs' programs"
+    echo "  ninja hosted-test  — run tests/sim/run.sh"
+    exit 0
+fi
 
 # --- Build mode ---
 
@@ -489,7 +685,10 @@ rule run_benchmarks
 
 build \$builddir/lib/lightio.o: cc src/lightio.c
 build \$builddir/lib/ring.o: cc src/ring.c
-build \$builddir/liblightio.a: ar \$builddir/lib/lightio.o \$builddir/lib/ring.o
+build \$builddir/lib/ops.o: cc src/ops.c
+build \$builddir/lib/task.o: cc src/task.c
+build \$builddir/lib/handle.o: cc src/handle.c
+build \$builddir/liblightio.a: ar \$builddir/lib/lightio.o \$builddir/lib/ring.o \$builddir/lib/ops.o \$builddir/lib/task.o \$builddir/lib/handle.o
 ${LIGHTC_EDGES}
 # --- The ABI tag of <lightio/version.h> ---
 
@@ -501,9 +700,10 @@ rule abi_tag
   command = sh tests/abi_tag.sh \$out "\$cc" "\$cflags" "\$ldflags" \$builddir/liblightio.a ${LIGHTC_LIB} "\$ar"
   description = CHECK the ABI tag of <lightio/version.h>
 
-build \$builddir/abi_tag.ok: abi_tag tests/abi_tag.sh | tests/abi_tag.c src/lightio.c src/ring.c ${LINK_DEPS}
+build \$builddir/abi_tag.ok: abi_tag tests/abi_tag.sh | tests/abi_tag.c src/lightio.c src/ring.c src/ops.c src/task.c src/handle.c ${LINK_DEPS}
 
-# --- The suites, on lightc's tests/test.h: the loop's, and its ring's ---
+# --- The suites, on lightc's tests/test.h: the loop's, its ring's, and its
+# table of operations' ---
 
 build \$builddir/test_lightio.o: cc tests/test_lightio.c
   cflags = \$cflags \$test_cflags
@@ -511,6 +711,21 @@ build \$builddir/test_lightio: link \$builddir/test_lightio.o | ${LINK_DEPS}
 build \$builddir/test_ring.o: cc tests/test_ring.c
   cflags = \$cflags \$test_cflags
 build \$builddir/test_ring: link \$builddir/test_ring.o | ${LINK_DEPS}
+build \$builddir/test_ops.o: cc tests/test_ops.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_ops: link \$builddir/test_ops.o | ${LINK_DEPS}
+# lio_run's tasks and scopes, src/task.c, on a kernel of the suite's own
+build \$builddir/test_task.o: cc tests/test_task.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_task: link \$builddir/test_task.o | ${LINK_DEPS}
+# A.8: the run's handles, src/handle.c, on a kernel of the suite's own
+build \$builddir/test_handle.o: cc tests/test_handle.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_handle: link \$builddir/test_handle.o | ${LINK_DEPS}
+# A.10: lio_run's options and caps, and its table and ring sized from them
+build \$builddir/test_limits.o: cc tests/test_limits.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_limits: link \$builddir/test_limits.o | ${LINK_DEPS}
 
 # --- The regress programs of tests/regress/manifest ---
 
@@ -534,12 +749,12 @@ build \$builddir/bench_echo: link \$builddir/bench_echo.o | ${LINK_DEPS}
 
 # --- What ninja and ninja test do ---
 
-build test: run_tests \$builddir/test_lightio \$builddir/test_ring${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
+build test: run_tests \$builddir/test_lightio \$builddir/test_ring \$builddir/test_ops \$builddir/test_task \$builddir/test_handle \$builddir/test_limits${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
 ${REGRESS_EDGE}
 ${PENDING_EDGE}
 build bench: run_benchmarks \$builddir/bench_echo
 
-build all: phony \$builddir/liblightio.a \$builddir/test_lightio \$builddir/test_ring${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
+build all: phony \$builddir/liblightio.a \$builddir/test_lightio \$builddir/test_ring \$builddir/test_ops \$builddir/test_task \$builddir/test_handle \$builddir/test_limits${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
 default all
 EOF
 

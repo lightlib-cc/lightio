@@ -1,0 +1,12 @@
+# tasks-deferred-work: A.7's rule that an operation's deadline fires only
+# once the time is settled, the kernel holding none of the ring's work
+# for its requests (IORING_SQ_TASKRUN), as 0.1.1's fix of
+# LIO-deferred-work made the idle limit's. Taken out: an operation's
+# deadline fires as the clock passes it, as a sleep's does, and cuts a
+# read whose bytes had come before it, the kernel still holding them.
+@@ src/task.c
+<<<
+    return t->deadline <= (t->wait == WAIT_OP ? run->settled : run->now);
+===
+    return t->deadline <= run->now;   /* V.1's unfix: an operation's deadline fires on the clock alone */
+>>>

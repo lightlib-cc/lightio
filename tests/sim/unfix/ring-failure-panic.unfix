@@ -1,0 +1,15 @@
+# ring-failure-panic: A.6's end of a run whose ring fails. An
+# io_uring_enter that fails with an error no wait passes, as EBADF, once
+# stopped the program; A.6's run takes the completions it left, ends every
+# task that can still end through the run's end, gives up the rest and
+# returns the errno. Taken out: the program is stopped again, as the
+# run's tasks were, with their locks, their memory and their fds.
+@@ src/task.c
+<<<
+    if (entered < 0 && entered != -LC_ERR_INTR) lio_ring_failed(run, (int32_t)-entered);
+===
+    (void)lio_ring_failed;
+    if (entered < 0 && entered != -LC_ERR_INTR)   /* V.1's unfix: the 0.1.x panic */
+        lc_panic("lightio: io_uring_enter failed with an error that does not pass, and the run's tasks wait "
+                 "on its ring: their memory cannot be freed, nor their waits ended");
+>>>

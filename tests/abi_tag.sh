@@ -101,7 +101,8 @@ fi
 # each source of the library.
 $cc -I"$work/include" $cflags -c src/lightio.c -o "$work/lightio.o"
 $cc -I"$work/include" $cflags -c src/ring.c -o "$work/ring.o"
-$ar rcs "$work/liblightio.a" "$work/lightio.o" "$work/ring.o"
+$cc -I"$work/include" $cflags -c src/ops.c -o "$work/ops.o"
+$ar rcs "$work/liblightio.a" "$work/lightio.o" "$work/ring.o" "$work/ops.o"
 if $cc "$work/abi_tag.o" "$work/liblightio.a" "$liblightc" $ldflags -o "$work/abi_tag-other-lib" \
         > "$work/other-lib.log" 2>&1; then
     fail "tests/abi_tag.c ($tag) linked with a liblightio.a of minor version 999"

@@ -1,0 +1,13 @@
+# run-end-bound: A.6's bound on the end of a run: the tasks still alive
+# stop_ns after the end began are given up (design.md, 5.4). Taken out: the
+# end waits for every task, however long it takes, and a task that ignores
+# its cancel holds the run, and the thread, for ever.
+@@ src/task.c
+<<<
+    if (run->ending && lio_clock(run) >= run->end_by) {
+        run->gave_up = true;
+        return;
+    }
+===
+    /* V.1's unfix: no bound */
+>>>

@@ -1,0 +1,14 @@
+# task-cancel-cleanup: A.6's rule that a cancelled wait for an operation
+# returns LC_ERR_CANCELED only once the operation and its cancel have both
+# completed, and both completions are reaped (design.md, 2.1 and 3), so
+# that the task cleans up with nothing of its own left in the kernel.
+# Taken out: a task cancelled in an operation's wait is made ready at once,
+# as its cancel is staged, and resumes to clean up while the kernel may
+# still write into its buffer.
+@@ src/task.c
+<<<
+        lio_cancel_push(run, index);
+===
+        lio_cancel_push(run, index);
+        if (why == LC_ERR_CANCELED) lio_ready_push(run, index);   /* V.1's unfix: resumed before the reap */
+>>>

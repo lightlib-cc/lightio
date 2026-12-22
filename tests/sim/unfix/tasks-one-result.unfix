@@ -1,0 +1,11 @@
+# tasks-one-result: A.7's rule that a wait whose deadline or cancel races
+# its operation's completion gives one result, the kernel's when the
+# operation completed (design.md, 5.3). Taken out: a wait whose deadline
+# fired gives LC_ERR_TIMEDOUT whatever the kernel gave, and the bytes a
+# read moved are lost.
+@@ src/task.c
+<<<
+    if (why != 0 && got == -LC_ERR_CANCELED) {
+===
+    if (why != 0) {   /* V.1's unfix: the deadline's result, whatever the kernel's */
+>>>

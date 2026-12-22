@@ -1859,33 +1859,38 @@ static void test_lightio_a_late_cancel_does_not_touch_the_next_request(void) {
 
 /* ===== A completion that matches nothing stops the program =====
  *
- * Each completion the loop reaps must be for an operation of its own: one
- * of the loop's, by its tag, or the request a slot waits for, by the
- * slot's index and the request's generation, or a cancel the loop made of
- * one. Any other means the loop's state is broken, and the program stops
- * with lc_panic, which names the case. The tests forge completions: a ring
- * of the test's own sends the loop's ring one, with IORING_OP_MSG_RING
- * (Linux 5.18), whose tag and result the test chooses, while a handler of
- * a new loop waits in lio_read. That handler's is the loop's first
- * connection, in slot 0, and its read is the slot's first request, of
- * generation 1; the tags are laid out as src/lightio.c's LIO_KIND_* and
- * LIO_SLOT_BITS say, which these tests follow.
+ * Each completion the loop reaps must name a record of its table of
+ * operations (src/ops.h) that is in flight, by kind, index and generation,
+ * with a completion of its kind due, and with a result its record allows.
+ * Any other means the loop's state, or the kernel, can be trusted no more,
+ * and the program stops with lc_panic, which names the case (invariants
+ * 3.3 and 8.1). The tests forge completions: a ring of the test's own
+ * sends the loop's ring one, with IORING_OP_MSG_RING (Linux 5.18), whose
+ * user_data and result the test chooses, while a handler of a new loop
+ * waits in lio_read. The table hands out records in order, from index 0:
+ * the loop's first pass takes 0 for the read of its eventfd and 1 for the
+ * accept, which, once done, goes last on the list; the handler's read, of
+ * a byte, then takes 2, of generation 0. The user_data are laid out as
+ * src/ops.h says, which these tests follow.
  *
- * The cancel of an earlier request of the slot, of generation 0, is a
- * late cancel, and touches nothing: the read goes on, and gets the byte
- * its client sends after it, even for a result of -EALREADY, which the
- * loop takes from a cancel of the request in flight as the kernel being in
- * the middle of it. Each of these is a panic, in a child: a request's
- * completion of generation 0, which is no request the slot waits for; a
- * cancel's of generation 1, which the loop never made; one naming slot
- * 65,535, beyond the loop's 1,024; and tags of no kind the loop makes.
+ * Each of these is a panic, in a child: a cancel's completion for the
+ * read, which the loop never cancelled; the read's of generation 1; one
+ * naming index 16,777,215, past the table; one of no kind; one of record
+ * 5, which is free; one of a task's kind for record 0, the loop's own; the
+ * read's, with a count of 2, past the byte it asked; and the read's with
+ * -4096, no errno.
+ *
+ * Until lightio 0.1.1 a cancel's completion that came after its request's
+ * was let through, as a late cancel, and touched nothing. Now a record is
+ * freed only once its cancel too has completed, so no cancel is late, and
+ * one that names no cancel due is refused as any other.
  */
 
 #define MSG_RING_OPCODE 40   /* IORING_OP_MSG_RING, <linux/io_uring.h> */
-#define FORGED_WAIT_MS  300  /* past the 100 ms src/lightio.c gives a request once its cancel completed */
-#define FORGED_REQUEST  (1ULL << 62)
-#define FORGED_CANCEL   (2ULL << 62)
-#define FORGED_GENERATION(g) ((uint64_t)(g) << 16)
+#define FORGED_TASK     (1ULL << 62)
+#define FORGED_CANCEL   (3ULL << 62)
+#define FORGED_GENERATION(g) ((uint64_t)(g) << 24)
+#define FORGED_READ     2    /* the handler's read's record */
 
 static int32_t forge_ring;   /* the loop's ring's fd */
 
@@ -1968,25 +1973,15 @@ static void test_lightio_completions_that_match_nothing_stop_the_program(void) {
     if (!io_uring_available) TEST_SKIP(NO_IO_URING);
     if (!msg_ring_works()) TEST_SKIP("IORING_OP_MSG_RING not available: Linux 5.18 or newer");
 
-    /* A late cancel: the read goes on, and gets its byte */
-    TEST_REQUIRE_EQ(a_loop_that_waits(), 0);
-    TEST_ASSERT_EQ(forge(FORGED_CANCEL | FORGED_GENERATION(0) | 0, -LC_ERR_ALREADY), 0);
-    TEST_ASSERT_EQ(forge(FORGED_CANCEL | FORGED_GENERATION(0) | 0, 0), 0);
-    lc_time_sleep_milliseconds(FORGED_WAIT_MS);
-    TEST_ASSERT_EQ(atomic_load(&forged_read_result), 1);   /* not resumed */
-    TEST_REQUIRE(misuse_client_fds[0] >= 0);
-    TEST_REQUIRE_OK(lc_socket_send(misuse_client_fds[0], "x", 1));
-    for (int i = 0; i < 2000 && atomic_load(&forged_read_result) == 1; i++) lc_time_sleep_milliseconds(1);
-    TEST_ASSERT_EQ(atomic_load(&forged_read_result), 1001);
-    lio_loop_stop(misuse_loop);
-    lc_thread_join(&misuse_runner);
-    lio_loop_destroy(misuse_loop);
-
-    expect_forged_panic(FORGED_REQUEST | FORGED_GENERATION(0) | 0, 1, "an earlier request's");
-    expect_forged_panic(FORGED_CANCEL | FORGED_GENERATION(1) | 0, -LC_ERR_ALREADY, "has not cancelled");
-    expect_forged_panic(FORGED_REQUEST | FORGED_GENERATION(1) | 0xFFFF, 1, "names a slot beyond");
-    expect_forged_panic(0x1234, 0, "names no operation");
-    expect_forged_panic(3ULL << 62, 0, "names no operation");
+    expect_forged_panic(FORGED_CANCEL | FORGED_GENERATION(0) | FORGED_READ, -LC_ERR_ALREADY,
+                        "has no completion of its kind due");
+    expect_forged_panic(FORGED_TASK | FORGED_GENERATION(1) | FORGED_READ, 1, "of another generation");
+    expect_forged_panic(FORGED_TASK | FORGED_GENERATION(0) | 0xFFFFFF, 1, "past the table");
+    expect_forged_panic(0x1234, 0, "it has no kind");
+    expect_forged_panic(FORGED_TASK | FORGED_GENERATION(0) | 5, 0, "not in flight");
+    expect_forged_panic(FORGED_TASK | FORGED_GENERATION(0) | 0, 0, "of another kind");
+    expect_forged_panic(FORGED_TASK | FORGED_GENERATION(0) | FORGED_READ, 2, "larger than the length");
+    expect_forged_panic(FORGED_TASK | FORGED_GENERATION(0) | FORGED_READ, -4096, "no errno");
 }
 
 /* ===== The loop enters the kernel once a pass =====

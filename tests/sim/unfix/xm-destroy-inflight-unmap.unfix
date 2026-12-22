@@ -1,0 +1,26 @@
+# xm-destroy-inflight-unmap: the fix of lightc's copy (regress
+# xm-destroy-inflight-unmap) and A.2's run's end: nothing of the loop's is
+# in flight as its stacks are unmapped. Each run, as it returns, cancels
+# and reaps what is in flight, the teardown does the same with any left,
+# and a slot whose request is still in flight keeps its stack. Taken out:
+# no drain at a run's end nor in the teardown, and every slot's stack
+# unmapped, as before the fix.
+@@ src/lightio.c
+<<<
+     * ring drained. */
+    lio_drain(loop, false);
+===
+     * ring drained. V.1's unfix: no drain. */
+>>>
+@@ src/lightio.c
+<<<
+    if (own) lio_drain(loop, true);
+===
+    (void)own;   /* V.1's unfix: no drain */
+>>>
+@@ src/lightio.c
+<<<
+    if (s->stack_base && !lio_slot_in_flight(s))
+===
+    if (s->stack_base)   /* V.1's unfix: unmapped, in flight or not */
+>>>

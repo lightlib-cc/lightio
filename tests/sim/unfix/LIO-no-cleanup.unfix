@@ -1,0 +1,11 @@
+# LIO-no-cleanup: a handler waiting as the loop ends was never resumed, so
+# its locks, its memory and its fds stayed. A.6's fix: the end of a run
+# cancels every task, which resumes, gives back what it holds and ends,
+# and only those not ended by the bound are given up. Taken out: the end
+# of a run gives up every task at once, as the 0.1.x loop's end does.
+@@ src/task.c
+<<<
+    lio_cancel_scope(run, &run->root);
+===
+    run->gave_up = true;   /* V.1's unfix: every task given up at once, none resumed */
+>>>

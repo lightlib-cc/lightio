@@ -1,0 +1,10 @@
+# tasks-no-timeout: A.7's wait in the kernel, bounded by the nearest
+# deadline, as its timeout (IORING_ENTER_EXT_ARG). Taken out: a pass with
+# no task ready waits for a completion alone, and a task that sleeps with
+# nothing in flight is never woken.
+@@ src/task.c
+<<<
+        timeout = first > run->now ? first - run->now : 0;
+===
+        timeout = first > run->now ? -1 : -1;   /* V.1's unfix: the deadline is not the wait's timeout */
+>>>

@@ -1,0 +1,18 @@
+# xm-destroy-inflight-unmap, its second half (the faultinject test of that
+# regress program, and A.2's teardown): where the teardown cannot cancel
+# or reap what is in flight, as every enter fails, it gives up, and keeps
+# what the kernel may still write: the stack of a slot whose request is
+# in flight, and the loop's memory while the eventfd's read is. Taken out:
+# both are freed all the same.
+@@ src/lightio.c
+<<<
+    if (s->stack_base && !lio_slot_in_flight(s))
+===
+    if (s->stack_base)   /* V.1's unfix: unmapped, in flight or not */
+>>>
+@@ src/lightio.c
+<<<
+    loop->keep_memory = own && loop->wake_armed;
+===
+    loop->keep_memory = false;   /* V.1's unfix: freed, its read in flight or not */
+>>>
