@@ -1,0 +1,12 @@
+# stop-close-in-write: A.9's close protocol, its second half. A stop that
+# read the eventfd's number before the run took it out of the stopper is
+# counted in the stopper's word until its write ends, and the run waits
+# for the count to reach 0 before it closes the eventfd, or leaves it open.
+# Taken out: no wait, so the stop's write may come after the close, into a
+# closed fd, whose number may be another file's.
+@@ src/task.c
+<<<
+    if (close && lio_stopper_writing(run->stopper) > 0) {
+===
+    if (false) {   /* A.9's unfix: no wait for the stops in their write */
+>>>

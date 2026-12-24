@@ -481,6 +481,78 @@ lio_deadline lio_after_ns(int64_t nanoseconds);
 #define LIO_STOP_MS_DEFAULT          1000
 #define LIO_STOP_MS_LIMIT            LIO_IDLE_LIMIT_MAX_MS
 
+/* ------------------------------------------------------------------------
+ * Stopping a run from outside it (A.9)
+ *
+ * A run is stopped from outside, from any thread or from a signal handler,
+ * through a stopper: an object of the program's, static, set up with
+ * LIO_STOPPER_INIT, and named in the run's lio_options (stopper, below):
+ *
+ *   static lio_stopper stopper = LIO_STOPPER_INIT;
+ *   static void on_term(int signo) { (void)signo; lio_stop(&stopper); }
+ *   ...
+ *   lio_options options = lio_options_default();
+ *   options.stopper = &stopper;
+ *   lc_result ran = lio_run(&options, program, NULL);
+ *
+ * A stop begins the end of the run that holds the stopper: every task is
+ * cancelled, as lio_scope_cancel cancels one, and the run waits for them
+ * to end, up to its stop_ms, then gives up those left, as "Cancellation
+ * and the end of a run" (below) says; lio_run then returns, .error 0 and
+ * .value the tasks given up. A stop is sticky: one made while no run holds
+ * the stopper, before the run or between two runs, is kept for the next
+ * run that takes it, which begins its end before its first task has run:
+ * main runs, cancelled, so each wait it makes fails at once with
+ * LC_ERR_CANCELED, and the run returns once it has ended. Each run clears
+ * the stop as it returns, so a stop stops one run; one made while a run
+ * returns is that run's. Stopping again does nothing more.
+ *
+ * The run wakes for a stop through an eventfd of its own, which it makes
+ * as it begins, and only for a run with a stopper, and reads through its
+ * ring: a signal handler cannot submit to a ring. The eventfd is the
+ * loop's: lio_adopt refuses it (LC_ERR_EXIST), max_handles does not count
+ * it, and the run closes it as it returns. The stopper holds the eventfd's
+ * number while its run has it; the run takes it out of the stopper, then
+ * waits for a stop that is in the middle of its write to the eventfd, and
+ * only then closes it, so that no stop ever writes into a number that has
+ * become another file. A stop that stays in its write for a second, as in
+ * a thread stopped by a debugger, makes the run leave the eventfd open, for
+ * the life of the process, rather than close it under the write.
+ *
+ * A stopper is of one run at a time: a run whose stopper another run
+ * holds stops the program (lc_panic), and so does a stopper that was not
+ * set up with LIO_STOPPER_INIT, or that is a copy of one a run holds. A
+ * stopper's memory must outlive every lio_stop and every run that names
+ * it: a static object does. One that a run holds must not be written by
+ * the program, nor copied in its place.
+ * ------------------------------------------------------------------------ */
+
+/* A stopper: 32 bytes that only lightio reads and writes, atomically. */
+struct lio_stopper {
+    uint64_t opaque[4];
+};
+typedef struct lio_stopper lio_stopper;
+
+/* The value a stopper starts with: `static lio_stopper s = LIO_STOPPER_INIT;`.
+ * Its first word is a mark that lio_stop and lio_run check. */
+#define LIO_STOPPER_MARK 0x73746f7070657221ULL   /* "stopper!" */
+#define LIO_STOPPER_INIT { { LIO_STOPPER_MARK, 0, 0, 0 } }
+
+/* Stop the run that holds `stopper`, or, while none does, the next run to
+ * take it, as above. It may be called from any thread, from a signal
+ * handler, whatever the thread it interrupts was doing, even running that
+ * run, and from a task of the run itself, at any time: before the run,
+ * during it, as it returns, or after it, when the stop waits for the next
+ * run. It is async-signal-safe and does not wait: it changes one atomic
+ * word, with no lock (a compare-and-swap that only another stop of the
+ * same stopper can make it try again), allocates nothing, and makes at
+ * most one system call, a write(2) of 8 bytes to the run's eventfd, the
+ * first stop of a run only, a stop made already making none; lightc keeps
+ * no errno, so none is changed. It returns nothing: it cannot fail but by
+ * misuse, which stops the program (lc_panic): a NULL stopper, one not set
+ * up with LIO_STOPPER_INIT, or a copy of one a run holds. */
+void lio_stop(lio_stopper *stopper);
+
 /* What a run may take: every cap of design.md's rule 6, and the bounds of
  * its waits. Each field has a default (lio_options_default) and a range;
  * a field of 0, or one out of its range, makes lio_run fail with
@@ -545,6 +617,13 @@ lio_deadline lio_after_ns(int64_t nanoseconds);
  *     it allows beside the core's (design.md, 7.4): none in this release,
  *     so 0, the default, the core alone; a bit lightio does not know gives
  *     LC_ERR_INVAL.
+ *   - stopper (A.9): the stopper through which lio_stop stops the run
+ *     ("Stopping a run from outside it", above), or NULL, the default:
+ *     the run cannot be stopped from outside, and ends as its first task
+ *     returns. With one, the run makes an eventfd, and keeps a read of it
+ *     in flight, the one operation of the loop's own beside the cancels,
+ *     for which max_tasks' sizes leave room (one record, and its cancel's
+ *     completion).
  * A program starts from lio_options_default() and changes what it needs,
  * so that a field a later release adds gets its default. */
 typedef struct {
@@ -561,6 +640,7 @@ typedef struct {
     int64_t  grace_ms;
     int64_t  stop_ms;
     uint32_t modules;
+    lio_stopper *stopper;   /* A.9 */
 } lio_options;
 
 /* The defaults above. */
@@ -600,6 +680,18 @@ typedef void (*lio_task_fn)(void *arg);
  * given up as the run ended, 0 when every task ended. When it is not 0,
  * memory the program gave those tasks may still be written by the kernel,
  * and the program should exit rather than reuse it.
+ *
+ * A.9: with a stopper in its options, the run also makes its eventfd, and
+ * fails with eventfd2's errno, as LC_ERR_MFILE, where it cannot, before
+ * main runs, leaving the stopper as it was; it takes the stopper before
+ * main runs, and a stopper another run holds stops the program
+ * (lc_panic), as does one not set up with LIO_STOPPER_INIT. A stop, kept
+ * from before the run or made during it, ends the run as above, .error 0.
+ * A read of the eventfd that fails, as when the program closed its fd,
+ * ends the run too, as nothing could wake it for a stop any more, and
+ * .error is that read's errno. A run with a stopper whose tasks all wait
+ * for ever (lio_sleep_until with LIO_NO_DEADLINE) waits for the stop,
+ * which can still end their waits, where one without stops the program.
  *
  * Several threads may each run a loop of their own at once. A call from
  * inside a task, of this loop or another, is refused with lc_panic: it
@@ -707,7 +799,8 @@ void lio_scope_cancel(lio_scope *scope);
  * which bounds the sleep. LIO_NO_DEADLINE waits
  * until the task is cancelled; a loop whose tasks all wait so, with
  * nothing else to wait for, stops the program, as nothing could ever wake
- * one. .value is 0.
+ * one, but for a run with a stopper, which waits for its stop (A.9).
+ * .value is 0.
  *
  * Panics: outside a task of the running loop, as lio_yield. */
 [[nodiscard]] lc_result lio_sleep_until(lio_deadline by);
@@ -729,7 +822,8 @@ void lio_scope_cancel(lio_scope *scope);
  * but within the grace it may ask for, below.
  *
  * The end of a run is the same cancel, of every task. A run ends so when
- * io_uring_enter fails with an error that no wait can pass, as EBADF. It
+ * io_uring_enter fails with an error that no wait can pass, as EBADF, and
+ * when it is stopped, by lio_stop (A.9, above). It
  * waits for its tasks to end, for a second at most, then gives up those
  * left: a task given up is never resumed; its stack stays mapped, and
  * whatever the kernel may still be doing with memory of its, as a
@@ -812,7 +906,8 @@ typedef struct {
  * .error: 0, with the handle in .value; LC_ERR_BADF for an fd that is
  * negative or not open; LC_ERR_EXIST for an fd the loop holds already,
  * under a handle open or one whose close waits for what is in flight, or
- * the loop's own ring: two handles never name one fd; LC_ERR_MFILE at the
+ * the loop's own ring, or its own eventfd (A.9): two handles never name
+ * one fd; LC_ERR_MFILE at the
  * run's max_handles, which a close or a release makes room under, once
  * what was in flight on the handle has completed. Nothing is changed on
  * an error. A loop cannot tell an fd of another loop's on the same

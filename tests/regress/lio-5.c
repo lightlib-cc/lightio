@@ -20,6 +20,15 @@
  * run on the same loop waits, and returns on a stop of its own. lio-stop.h
  * says how each case runs and what it checks. With the defect, every case's
  * run went on, idle, and its child died of the watchdog's SIGALRM.
+ *
+ * A.9 ports the cases to lio_run, the new core: a stop made with lio_stop
+ * before the run, and by a handler before it, is kept, and the run ends
+ * before its tasks wait, its main cancelled from the start; a stop made
+ * right after the runner's thread starts, in 20 trials, before the run
+ * takes the stopper or after; and the kept stop is used once, a second
+ * run waiting for a stop of its own. On Linux, skipped where io_uring is
+ * not, and on a kernel of the test's own (lio-stop-kernel.h), with real
+ * threads and signals.
  */
 
 #include "lio-stop.h"
@@ -56,6 +65,23 @@ static void test_kept_stop_is_used_once(void) {
     stop_case(STOP_THREADED, STOP_KEPT_ONCE, STOP_ON_PORT_0);
 }
 
+/* A.9: on lio_run */
+static void stop_before_lio_run_is_kept(const lio_ring_kernel *kernel) {
+    stop_run_case(kernel, STOP_BEFORE_RUN);
+    stop_run_case(kernel, STOP_IN_A_HANDLER_BEFORE);
+    stop_run_case(kernel, STOP_AT_START);
+    stop_run_case(kernel, STOP_KEPT_ONCE);
+}
+
+static void test_stop_before_lio_run_is_kept(void) {
+    STOP_REQUIRE_RUN();
+    stop_before_lio_run_is_kept(NULL);
+}
+
+static void test_stop_before_lio_run_is_kept_on_a_kernel_of_the_tests_own(void) {
+    stop_before_lio_run_is_kept(&sk_kernel);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -66,5 +92,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_stop_before_threaded_run_is_kept_on_port_0);
     TEST_RUN(test_stop_before_threaded_run_is_kept_in_a_netns);
     TEST_RUN(test_kept_stop_is_used_once);
+    TEST_RUN(test_stop_before_lio_run_is_kept);
+    TEST_RUN(test_stop_before_lio_run_is_kept_on_a_kernel_of_the_tests_own);
     return test_main();
 }

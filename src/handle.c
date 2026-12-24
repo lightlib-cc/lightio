@@ -183,6 +183,7 @@ int32_t lio_handles_init(lio_handles *t, const lio_ring *ring, uint32_t capacity
     lc_bytes_fill(t, 0, sizeof *t);
     if (capacity == 0 || capacity > LIO_MAX_HANDLES_LIMIT || records == 0) return LC_ERR_INVAL;
     t->ring = ring;
+    t->own_fd = -1;   /* A.9: set by the run once it has its eventfd */
     t->capacity = capacity;
     t->records = records;
     t->free_head = t->free_tail = LIO_HANDLE_NIL;
@@ -275,8 +276,9 @@ lio_handle_result lio_adopt(int32_t fd) {
     /* An fd the process has open: its flags are read, and kept as they are */
     lc_sysret flags = lc_kernel_fcntl(fd, F_GETFD, 0);
     if (flags < 0) return (lio_handle_result){ .error = (int32_t)-flags };
-    /* One handle an fd: not one the loop holds already, nor its ring's */
-    if (fd == t->ring->fd || lio_map_find(t, fd) != LIO_HANDLE_NIL)
+    /* One handle an fd: not one the loop holds already, nor its ring's,
+     * nor, A.9, its eventfd, which a stop may write until the run closes it */
+    if (fd == t->ring->fd || fd == t->own_fd || lio_map_find(t, fd) != LIO_HANDLE_NIL)
         return (lio_handle_result){ .error = LC_ERR_EXIST };
     uint32_t index = lio_index_take(t);
     if (index == LIO_HANDLE_NIL) {

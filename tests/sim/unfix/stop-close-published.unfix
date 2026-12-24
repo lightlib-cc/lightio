@@ -1,0 +1,21 @@
+# stop-close-published: A.9's close protocol, its first half. The run takes
+# its eventfd out of the stopper before it closes it, so that no stop can
+# read its number once it is closed, when it may be another file's. Taken
+# out: the run closes the eventfd first and takes it out after, so that a
+# stop made between the two writes into a closed fd.
+@@ src/task.c
+<<<
+    lio_stopper_unpublish(run->stopper);
+    bool close = !run->wake_kept;
+===
+    bool close = !run->wake_kept;
+    if (close) lio_ring_close_file(&run->ring, run->wake_fd);   /* A.9's unfix: closed first */
+    lio_stopper_unpublish(run->stopper);
+>>>
+@@ src/task.c
+<<<
+    if (close) lio_ring_close_file(&run->ring, run->wake_fd);
+    run->handles.own_fd = -1;
+===
+    run->handles.own_fd = -1;
+>>>

@@ -107,8 +107,8 @@
  * memory or use the fd (2.4), but shut down, if a socket, as the 0.1.x
  * loop's teardown does, so that the kernel's receive there ends; lio_run
  * says how many tasks it gave up in .value.
- * The run starts its end from lio_run_end_now (task.h), which A.9's stop
- * calls, and as its ring fails.
+ * The run starts its end from lio_run_end_now (task.h), from a stop of
+ * its stopper (A.9, below), and as its ring fails.
  *
  * A ring that fails. An io_uring_enter that fails with an error no wait
  * can pass, as EBADF, would fail again at every enter: the run takes the
@@ -120,6 +120,24 @@
  * at once), and once no task
  * is ready, which nothing could change any more, or at the bound, those
  * left are given up at once. lio_run returns the errno, and how many.
+ *
+ * A.9: stopping (design.md, section 6, lio_stop; the stopper's protocol is
+ * at "A.9: stopping", below). A run with a stopper makes an eventfd, puts
+ * its number in the stopper, and keeps a read of it in flight on its ring,
+ * a record of the loop's own (LIO_OP_LOOP, the one record of the table
+ * beside the tasks'), armed again in each pass after it completes. A
+ * stop marks the stopper and, the first of the run's, writes the
+ * eventfd, which completes the read: so a pass that waits in the kernel
+ * wakes, from a stop on any thread or in any signal handler. Each pass
+ * looks at the mark as it begins, and the first that finds it begins the
+ * run's end (lio_run_end), as lio_run_end_now does; a mark made before the
+ * run took the stopper is found as the run puts its eventfd in it, and
+ * ends the run before main has run. As the run returns, the read, if in
+ * flight, is cancelled and reaped, within stop_ns (or left ABANDONED, the
+ * run's memory and the eventfd kept for ever, rule 2, where it cannot be);
+ * then the eventfd is taken out of the stopper, the run waits for a stop in
+ * the middle of its write, and only then closes the eventfd, and lets the
+ * stopper go, its mark cleared.
  */
 
 #include <lightio/lightio.h>
@@ -131,6 +149,7 @@
 #include <lightc/string.h>
 #include <lightc/syscall.h>
 #include <lightc/time.h>
+#include <stdatomic.h>
 #include "lightio_kernel.h"
 #include "ring.h"
 #include "ops.h"
@@ -164,6 +183,7 @@
  * max_tasks, LIO_MAX_TASKS_LIMIT. Every size here is then far from
  * wrapping its 32 bits. */
 #define LIO_RUN_OWN         1u
+#define LIO_RUN_WAKE        0u   /* A.9: the owner of the loop's own record, the read of its eventfd */
 #define LIO_RUN_SQ_MAX      512u
 #define LIO_RUN_CQ_MAX      65536u
 #define LIO_RUN_RECORDS_MAX (LIO_MAX_TASKS_LIMIT + LIO_RUN_OWN)
@@ -327,6 +347,18 @@ typedef struct {
      * of tasks in flight, max_tasks at most */
     lio_caps met;
     uint32_t task_ops;
+    /* A.9: the stopper of its options, or NULL; its eventfd, or -1; the
+     * record of the eventfd's read while in flight, or LIO_OPS_NIL, and
+     * the 8 bytes it reads into; the errno of a read that failed, which
+     * ended the run; and whether the read's last completion could not be
+     * confirmed, so that the loop's memory, which it names, and the
+     * eventfd stay for ever (rule 2) */
+    lio_stopper *stopper;
+    int32_t  wake_fd;
+    uint32_t wake_record;
+    uint64_t wake_count;
+    int32_t  wake_error;
+    bool     wake_kept;
     /* A.10: the records of its table of operations, `ops`, as many as its
      * max_tasks sizes (lio_run_sizes), in the loop's own allocation: last,
      * as an array of no fixed size */
@@ -674,6 +706,219 @@ static void lio_shut_given_up(lio_run_loop *run) {
 }
 
 /* ========================================================================
+ * A.9: stopping: the stopper's protocol (task.h, lio_stop_enter and on)
+ *
+ * A stopper is the program's struct lio_stopper, read here as
+ * lio_stopper_state: a mark, LIO_STOPPER_MARK, that LIO_STOPPER_INIT
+ * writes; one 64-bit word that holds all the state stops and runs share;
+ * the stopper's own address, as the run that took it last wrote it; and
+ * the kernel its run's eventfd is written through. The word:
+ *
+ *   bits  0..31  the eventfd's number + 1 while a run has it in the
+ *                stopper, published; 0 while none is
+ *   bit  32      STOP: a stop was made, and no run has cleared it since
+ *   bit  33      TAKEN: a run holds the stopper
+ *   bits 34..63  WRITING: the stops between their mark and the end of
+ *                their write, each having seen the eventfd published
+ *
+ * Every change of the word is one atomic read-modify-write, sequentially
+ * consistent, so that all of them, a stop's and a run's, happen in one
+ * order, and each sees the word as the last left it. No step takes a
+ * lock, nor waits on another step, but the run's wait for WRITING to go
+ * to 0, below, which a stop never makes; a stop is a compare-and-swap that
+ * only another stop's, or a run's step, makes it try again, then at most
+ * one write(2), then a fetch-and-subtract.
+ *
+ * A stop (lio_stop_enter): STOP set already, it does nothing: an earlier
+ * stop's write, or the run's look at the mark, wakes the run. Else it sets
+ * STOP, and, in the same step, when an eventfd is published, adds one to
+ * WRITING and takes the number from the word it changed: the number it
+ * writes is the one published at that step, never a copy read before or
+ * after. It writes 1 to it (lio_stop_write), once, then takes one from
+ * WRITING (lio_stop_leave).
+ *
+ * A run: takes the stopper, TAKEN set where it was not, else a panic: one
+ * run at a time; writes the kernel and the stopper's address; makes its
+ * eventfd; publishes it, in the step that also reads STOP: a stop that
+ * came before is found there, kept, and ends the run before main runs. As
+ * it returns, it unpublishes the eventfd, waits until WRITING is 0, then
+ * closes it, and last clears STOP and TAKEN in one step.
+ *
+ * Why no stop writes into a closed fd, or one that has become another
+ * file. A stop writes only a number that it took from the word in the
+ * step that added one to WRITING, so while it is counted there. The run
+ * closes the eventfd only after the step that unpublished it, and after
+ * it then read WRITING as 0. Take a stop that writes: its step came before
+ * the unpublish, or the number would have been 0 in it; so the unpublish's
+ * step, and every read after it, sees the stop counted until its
+ * fetch-and-subtract, which comes after its write returned; so the run's
+ * read of 0 comes after the write, and the close after that read. Every
+ * write of a stop is so before the close of the fd it names. A stop whose
+ * step comes after the unpublish sees no number and writes nothing. A
+ * stop that stays counted for LIO_STOP_WRITE_WAIT_NS, as one on a thread
+ * stopped by a debugger, makes the run leave the eventfd open for ever: a
+ * leak of one fd rather than a close under a write.
+ *
+ * Why no stop is lost (a run that waits in the kernel for ever, a stop
+ * made). A stop's step comes before the publish, or between the publish
+ * and the unpublish, or after. Before: the publish reads STOP, and the
+ * run ends at once. Between: the stop that set STOP writes the eventfd,
+ * whose read the run keeps in flight, or has the next pass arm, and a read
+ * finds the count the write left, so the run's wait ends, and the next
+ * pass reads STOP; a later stop finds STOP set already, made by one that
+ * woke the run. After: the run is returning, and clears STOP with TAKEN:
+ * the stop was the run's, which is ending; a stop after that step is kept
+ * for the next run.
+ *
+ * Why the unpublish cannot wait on a stop it interrupted. The run waits
+ * only for stops counted in WRITING, which saw the eventfd published. A
+ * signal handler on the run's thread that calls lio_stop while the run
+ * waits finds the eventfd unpublished already, and returns at once. The
+ * run's own thread cannot be in the middle of a stop as it waits: a task
+ * that stops its own run has returned from lio_stop before the run's code
+ * runs again, and no handler that interrupts a stop can run the run's
+ * end, which runs only in lio_run's own frame.
+ *
+ * The eventfd's counter. One stop a run writes it, as STOP stays set until
+ * the run clears it, and a run makes a new eventfd: the counter is 1 at
+ * most, and the write of a blocking eventfd, which waits only for a
+ * counter past UINT64_MAX - 1, never waits. A count the run reads with no
+ * STOP set, as from a program that writes the fd itself, wakes a pass,
+ * which finds nothing to do, and arms the read again.
+ *
+ * What is checked of misuse: a stopper whose mark is not LIO_STOPPER_MARK,
+ * as one not set up with LIO_STOPPER_INIT (a static object left zero, or a
+ * frame's garbage), stops the program at lio_stop and at lio_run; a run
+ * whose stopper another holds, at lio_run; a copy of a stopper a run
+ * holds, whose word names the eventfd while its own address is not the one
+ * the run wrote, at the stop that would write it. A stopper the program
+ * writes over while a run holds it, or frees, cannot be told from a sound
+ * one, as any memory of the program's that it corrupts.
+ * ======================================================================== */
+
+struct __attribute__((may_alias)) lio_stopper_state {
+    uint64_t                         mark;
+    uint64_t                         word;
+    struct lio_stopper_state        *self;
+    const lio_ring_kernel           *kernel;
+};
+typedef struct lio_stopper_state lio_stopper_state;
+_Static_assert(sizeof(lio_stopper_state) == sizeof(lio_stopper), "a stopper's state is the program's lio_stopper");
+_Static_assert(_Alignof(lio_stopper_state) <= _Alignof(lio_stopper), "and its alignment");
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && sizeof(long long) == sizeof(uint64_t),
+               "lio_stop's word must be lock-free, as a signal handler may interrupt a step of it");
+
+#define STOPPER_FD      0xFFFFFFFFULL
+#define STOPPER_STOP    (1ULL << 32)
+#define STOPPER_TAKEN   (1ULL << 33)
+#define STOPPER_WRITING_SHIFT 34
+#define STOPPER_ONE_WRITING   (1ULL << STOPPER_WRITING_SHIFT)
+
+#define LIO_STOPPER_NOT_SET_UP(name) name ": the stopper was not set up with LIO_STOPPER_INIT: a stopper is a "  \
+                                          "static object of the program's, `static lio_stopper s = "             \
+                                          "LIO_STOPPER_INIT;`"
+
+/* The stopper's state, or a panic with `misuse` */
+static lio_stopper_state *lio_stopper_of(const lio_stopper *stopper, const char *misuse) {
+    lio_stopper_state *s = (lio_stopper_state *)(uintptr_t)stopper;
+    if (s == NULL || __atomic_load_n(&s->mark, __ATOMIC_RELAXED) != LIO_STOPPER_MARK) lc_panic(misuse);
+    return s;
+}
+
+static uint64_t lio_word(const lio_stopper_state *s) {
+    return __atomic_load_n(&s->word, __ATOMIC_SEQ_CST);
+}
+
+static bool lio_word_swap(lio_stopper_state *s, uint64_t *seen, uint64_t next) {
+    return __atomic_compare_exchange_n(&s->word, seen, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+bool lio_stop_enter(lio_stopper *stopper, lio_stop_window *window) {
+    lio_stopper_state *s = lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_stop"));
+    uint64_t word = lio_word(s);
+    for (;;) {
+        if (word & STOPPER_STOP) return false;
+        uint64_t next = word | STOPPER_STOP;
+        if (word & STOPPER_FD) next += STOPPER_ONE_WRITING;
+        if (lio_word_swap(s, &word, next)) break;
+    }
+    /* `word` is as this step found it */
+    if ((word & STOPPER_FD) == 0) return false;
+    if (__atomic_load_n(&s->self, __ATOMIC_ACQUIRE) != s) {
+        lio_stop_leave(stopper);
+        lc_panic("lio_stop: the stopper is a copy of one a run holds: a stopper stays where it is, a static "
+                 "object of the program's");
+    }
+    window->fd = (int32_t)((word & STOPPER_FD) - 1);
+    window->kernel = __atomic_load_n(&s->kernel, __ATOMIC_ACQUIRE);
+    return true;
+}
+
+void lio_stop_write(const lio_stop_window *window) {
+    (void)lio_ring_event_write(window->kernel, window->fd);
+}
+
+void lio_stop_leave(lio_stopper *stopper) {
+    lio_stopper_state *s = lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_stop"));
+    uint64_t before = __atomic_fetch_sub(&s->word, STOPPER_ONE_WRITING, __ATOMIC_SEQ_CST);
+    if ((before >> STOPPER_WRITING_SHIFT) == 0)
+        lc_panic("lio_stop: the stopper counts no stop in its write: its memory was written over");
+}
+
+/* lightio's public stop: design.md, section 6; <lightio/lightio.h> */
+void lio_stop(lio_stopper *stopper) {
+    lio_stop_window window;
+    if (!lio_stop_enter(stopper, &window)) return;
+    lio_stop_write(&window);
+    lio_stop_leave(stopper);
+}
+
+void lio_stopper_take(lio_stopper *stopper, const lio_ring_kernel *kernel) {
+    lio_stopper_state *s = lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"));
+    uint64_t word = lio_word(s);
+    do {
+        if (word & STOPPER_TAKEN)
+            lc_panic("lio_run: the stopper of its options is held by another run: a stopper is of one run "
+                     "at a time");
+    } while (!lio_word_swap(s, &word, word | STOPPER_TAKEN));
+    /* Before the publish, whose step releases them to the stop that reads
+     * the number */
+    __atomic_store_n(&s->self, s, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->kernel, kernel, __ATOMIC_RELEASE);
+}
+
+bool lio_stopper_publish(lio_stopper *stopper, int32_t fd) {
+    lio_stopper_state *s = lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"));
+    if (fd < 0) lc_panic("lightio: a run published no eventfd to its stopper");
+    uint64_t word = lio_word(s);
+    while (!lio_word_swap(s, &word, (word & ~STOPPER_FD) | ((uint64_t)(uint32_t)fd + 1))) {
+    }
+    return (word & STOPPER_STOP) != 0;
+}
+
+bool lio_stopper_stopped(const lio_stopper *stopper) {
+    return (lio_word(lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"))) & STOPPER_STOP) != 0;
+}
+
+void lio_stopper_unpublish(lio_stopper *stopper) {
+    lio_stopper_state *s = lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"));
+    uint64_t word = lio_word(s);
+    while (!lio_word_swap(s, &word, word & ~STOPPER_FD)) {
+    }
+}
+
+uint32_t lio_stopper_writing(const lio_stopper *stopper) {
+    return (uint32_t)(lio_word(lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"))) >> STOPPER_WRITING_SHIFT);
+}
+
+void lio_stopper_give_back(lio_stopper *stopper) {
+    lio_stopper_state *s = lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"));
+    uint64_t word = lio_word(s);
+    while (!lio_word_swap(s, &word, word & ~(STOPPER_FD | STOPPER_STOP | STOPPER_TAKEN))) {
+    }
+}
+
+/* ========================================================================
  * Stacks
  * ======================================================================== */
 
@@ -1001,6 +1246,62 @@ static void lio_fire(lio_run_loop *run) {
 
 #define LIO_WRONG_OWNER "lightio: a completion's record is not the one its owner waits for"
 
+/* ========================================================================
+ * A.9: the wake: the read of the run's eventfd (the comment at the top)
+ * ======================================================================== */
+
+#define LIO_NO_OWN_RECORD "lightio: the run's table of operations has no record free for the read of its eventfd, " \
+                          "though it holds one for the loop's own"
+
+/* A stop begins the run's end, as lio_run_end_now does */
+static void lio_run_stopped(lio_run_loop *run) {
+    if (run->ending) return;
+    run->counts.stops = 1;
+    lio_run_end(run);
+}
+
+/* Keep a read of the eventfd in flight, so that a stop's write ends the
+ * pass's wait: staged here, it goes to the kernel with the pass's enter.
+ * Not once the run's end has begun, which a stop changes nothing of, nor
+ * on a ring that failed. One that cannot be staged, the submission queue
+ * full and the kernel taking none, is tried again by the next pass; the
+ * mark of a stop meanwhile is read as each pass begins. Its record is the
+ * one the table keeps beside the tasks' (A.10, LIO_RUN_OWN), and the CQ
+ * has room for its completion and its cancel's. */
+static void lio_wake_arm(lio_run_loop *run) {
+    if (run->wake_fd < 0 || run->wake_record != LIO_OPS_NIL || run->ending || run->failed != 0) return;
+    lio_op_ask ask = { .kind = LIO_OP_LOOP, .owner = LIO_RUN_WAKE, .opcode = LIO_IORING_OP_READ,
+                       .shape = LIO_OP_ONCE, .asked = sizeof run->wake_count, .deadline = INT64_MAX };
+    uint32_t index = lio_ops_alloc(&run->ops, &ask);
+    if (index == LIO_OPS_NIL) lc_panic(LIO_NO_OWN_RECORD);
+    if (!lio_run_stage(run, LIO_IORING_OP_READ, run->wake_fd, (uint64_t)(uintptr_t)&run->wake_count,
+                       sizeof run->wake_count, 0, lio_ops_user_data(&run->ops, index))) {
+        lio_ops_free(&run->ops, index);
+        return;
+    }
+    lio_ops_submitted(&run->ops, index);
+    run->wake_record = index;
+}
+
+/* A completion of the read, or of its cancel: at the record's last, the
+ * read is no longer in flight, and the next pass arms it again, unless the
+ * end has begun. A count, a cancel's -ECANCELED or a signal's -EINTR is
+ * nothing more: the pass that follows reads the stop's mark. Any other
+ * errno, as -EBADF for a program that closed the fd, ends the run, with
+ * that errno for lio_run's .error, as nothing could wake it for a stop any
+ * more: as the 0.1.x loop's run does (src/lightio.c, LIO_OWN_WAKE). */
+static void lio_wake_event(lio_run_loop *run, const lio_op_event *e) {
+    if (e->owner != LIO_RUN_WAKE || e->index != run->wake_record) lc_panic(LIO_WRONG_OWNER);
+    if (!e->last) return;
+    int32_t got = lio_ops_record(&run->ops, e->index)->result;
+    lio_ops_free(&run->ops, e->index);
+    run->wake_record = LIO_OPS_NIL;
+    run->counts.wakes++;
+    if (got >= 0 || got == -LC_ERR_CANCELED || got == -LC_ERR_INTR) return;
+    if (run->wake_error == 0) run->wake_error = -got;
+    lio_run_end(run);
+}
+
 /* A completion, through the table of operations, which stops the program
  * at one that matches nothing (design.md, invariants 3.2 and 3.3), then to
  * its record's owner, which must wait on that very record: at the
@@ -1009,6 +1310,11 @@ static void lio_fire(lio_run_loop *run) {
  * closing handle once its last operation's last completion is reaped. */
 static void lio_deliver(lio_run_loop *run, const lio_uring_cqe *cqe) {
     lio_op_event e = lio_ops_complete(&run->ops, cqe);
+    /* A.9: the loop's own record, the read of its eventfd */
+    if (e.kind == LIO_OP_LOOP) {
+        lio_wake_event(run, &e);
+        return;
+    }
     if (e.kind != LIO_OP_TASK || e.owner >= run->used) lc_panic(LIO_WRONG_OWNER);
     lio_task *t = &run->tasks[e.owner];
     if (t->state != TASK_WAITING || t->wait != WAIT_OP || t->record != e.index || t->closing != NULL)
@@ -1033,8 +1339,65 @@ static void lio_take(lio_run_loop *run) {
     run->counts.completions += taken;
 }
 
+/* A.9: as the run returns, the read of its eventfd, if it is in flight,
+ * is cancelled and its completions reaped, both, for stop_ns at most, so
+ * that the kernel holds nothing of the loop's memory nor of the eventfd
+ * after; the completions of the tasks' operations that come meanwhile are
+ * taken as a pass takes them. Where that cannot be, on a ring that failed,
+ * whose kernel takes no enter, or past the bound, the read stays, to be
+ * left ABANDONED with the tasks' (2.4), and the loop's memory, into which
+ * it would write, and the eventfd stay for ever (rule 2). */
+static void lio_wake_cancel(lio_run_loop *run) {
+    uint32_t index = run->wake_record;
+    if (index == LIO_OPS_NIL) return;
+    if (run->failed == 0 && lio_ops_record(&run->ops, index)->state == LIO_OP_IN_FLIGHT &&
+        lio_run_stage(run, LIO_IORING_OP_ASYNC_CANCEL, -1, lio_ops_user_data(&run->ops, index), 0, 0,
+                      lio_ops_cancel_user_data(&run->ops, index))) {
+        lio_ops_cancelled(&run->ops, index);
+        run->counts.cancels++;
+        int64_t until = lio_clock(run);
+        until = until > INT64_MAX - run->stop_ns ? INT64_MAX : until + run->stop_ns;
+        while (run->wake_record != LIO_OPS_NIL) {
+            int64_t now = lio_clock(run);
+            if (now >= until) break;
+            lc_sysret entered = lio_ring_wait(&run->ring, until - now);
+            lio_take(run);
+            if (entered < 0 && entered != -LC_ERR_INTR) break;
+        }
+    }
+    if (run->wake_record != LIO_OPS_NIL) run->wake_kept = true;
+}
+
+/* A.9: the eventfd out of the stopper, the stops in the middle of their
+ * write waited for, and only then the eventfd closed, then the stopper let
+ * go, its mark cleared (the protocol's comment, "A.9: stopping"). With the
+ * read still in the kernel's hands (wake_kept), or a stop that stays in its
+ * write past LIO_STOP_WRITE_WAIT_NS, the eventfd is left open for ever. */
+static void lio_wake_close(lio_run_loop *run) {
+    lio_stopper_unpublish(run->stopper);
+    bool close = !run->wake_kept;
+    if (close && lio_stopper_writing(run->stopper) > 0) {
+        int64_t until = lio_clock(run) + LIO_STOP_WRITE_WAIT_NS, nap = LIO_STOP_NAP_FIRST_NS;
+        while (lio_stopper_writing(run->stopper) > 0) {
+            if (lio_clock(run) >= until) {
+                close = false;
+                break;
+            }
+            lio_ring_nap(&run->ring, nap);
+            if (nap < LIO_STOP_NAP_MOST_NS) nap *= 2;
+        }
+    }
+    if (close) lio_ring_close_file(&run->ring, run->wake_fd);
+    run->handles.own_fd = -1;
+    run->wake_fd = -1;
+    lio_stopper_give_back(run->stopper);
+}
+
 static void lio_pass(lio_run_loop *run) {
     run->counts.passes++;
+
+    /* A.9: a stop of the run's stopper, made since the last pass looked */
+    if (run->stopper != NULL && !run->ending && lio_stopper_stopped(run->stopper)) lio_run_stopped(run);
 
     /* 1. Each task that is ready as the pass begins, once */
     uint32_t batch = run->ready_head;
@@ -1069,11 +1432,16 @@ static void lio_pass(lio_run_loop *run) {
 
     /* 4. The kernel, once: for nothing with a task ready, and not at all
      * when nothing is in flight or staged either; else until a completion,
-     * or the nearest deadline */
+     * or the nearest deadline. A.9: the read of the eventfd, armed here,
+     * is no reason to enter with a task ready, as the next pass reads the
+     * stop's mark; with none ready, it is a reason to wait, for a stop,
+     * which can still make a task ready by cancelling it */
+    lio_wake_arm(run);
+    bool waking = run->wake_record != LIO_OPS_NIL;
     bool ready = run->ready_head != NIL;
-    bool kernel = run->ring.in_flight > 0 || run->cancel_head != NIL;
+    bool kernel = run->ring.in_flight > (waking ? 1u : 0u) || run->cancel_head != NIL;
     if (!kernel && ready) return;
-    if (!kernel && run->heap_len == 0 && !run->ending)
+    if (!kernel && run->heap_len == 0 && !run->ending && !waking)
         lc_panic("lightio: no task of the run is ready, and none waits for anything that could make one so");
     int64_t timeout = -1;
     if (ready) {
@@ -1316,6 +1684,31 @@ lc_result lio_run_on(const lio_ring_kernel *kernel, const lio_options *options, 
         return lc_err(error);
     }
 
+    /* A.9: with a stopper, the eventfd a stop writes, which the run reads
+     * through its ring, the loop's own (lio_adopt refuses it); where it
+     * cannot be made, the run fails with eventfd2's errno, the stopper
+     * untouched. Then the stopper taken, a panic if another run holds it,
+     * and the eventfd published to it, which says whether a stop came
+     * before: kept, it ends the run as soon as main is spawned. */
+    run->wake_fd = -1;
+    run->wake_record = LIO_OPS_NIL;
+    bool stopped_before = false;
+    if (o.stopper != NULL) {
+        (void)lio_stopper_of(o.stopper, LIO_STOPPER_NOT_SET_UP("lio_run"));
+        lc_sysret efd = lio_ring_event_fd(&run->ring);
+        if (efd < 0) {
+            lio_handles_end(&run->handles);
+            lio_ring_close(&run->ring);
+            lio_run_free(run);
+            return lc_err((int32_t)-efd);
+        }
+        run->stopper = o.stopper;
+        run->wake_fd = (int32_t)efd;
+        run->handles.own_fd = run->wake_fd;
+        lio_stopper_take(run->stopper, kernel);
+        stopped_before = lio_stopper_publish(run->stopper, run->wake_fd);
+    }
+
     /* The first task, then the passes until it ends, or, A.6, until the
      * run's end gives up the tasks left */
     void *outer = lio_current_get();
@@ -1323,7 +1716,10 @@ lc_result lio_run_on(const lio_ring_kernel *kernel, const lio_options *options, 
     lc_result first = lio_spawn_in(run, &run->root, main, arg, (uint8_t)run->default_class);
     uint32_t given_up = 0;
     if (lc_is_ok(first)) {
+        if (stopped_before) lio_run_stopped(run);   /* A.9: main runs cancelled */
         while (!run->main_ended && !run->gave_up) lio_pass(run);
+        /* A.9: the read of the eventfd cancelled and reaped, or kept */
+        lio_wake_cancel(run);
         if (run->gave_up) {
             /* A.6: never resumed; each stack stays mapped, as run_free
              * leaves it, and each record in flight ABANDONED, never freed
@@ -1334,8 +1730,11 @@ lc_result lio_run_on(const lio_ring_kernel *kernel, const lio_options *options, 
             lio_shut_given_up(run);
         } else {
             if (run->live != 0) lc_panic("lightio: tasks outlived the run's first task");
-            if (run->ring.in_flight != 0 || lio_ops_busy(&run->ops))
+            if (!run->wake_kept && (run->ring.in_flight != 0 || lio_ops_busy(&run->ops)))
                 lc_panic("lightio: the run's tasks have ended with an operation of theirs still in flight");
+            /* A.9: the read of the eventfd, which the kernel may still
+             * complete into the loop's memory: ABANDONED, never freed */
+            if (run->wake_kept) (void)lio_ops_abandon(&run->ops);
         }
     }
     lio_current_set(outer);
@@ -1345,11 +1744,16 @@ lc_result lio_run_on(const lio_ring_kernel *kernel, const lio_options *options, 
 
     /* A.8: the fds of the handles still open are the loop's to close */
     lio_handles_end(&run->handles);
+    /* A.9: the eventfd out of the stopper, closed once no stop writes it,
+     * and the stopper let go, before lio_run returns */
+    if (run->stopper != NULL) lio_wake_close(run);
     lio_ring_close(&run->ring);
     /* A.6: the errno of an enter that failed for good, and the tasks given
-     * up, before the run's memory goes */
-    int32_t failed = run->failed;
-    lio_run_free(run);
+     * up, before the run's memory goes; A.9: or the errno of the read of
+     * the eventfd, which ended the run. The memory stays, for ever, where
+     * that read's last completion could not be confirmed (rule 2) */
+    int32_t failed = run->failed != 0 ? run->failed : run->wake_error;
+    if (!run->wake_kept) lio_run_free(run);
     if (lc_is_err(first)) return first;
     return (lc_result){ .value = given_up, .error = failed };
 }

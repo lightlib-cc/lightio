@@ -124,6 +124,9 @@ typedef struct lio_handles {
     uint32_t         map_mask;
     uint32_t         open, closing;
     lio_handle_counts counts;
+    /* A.9: the loop's own eventfd, the wake of its stopper, which lio_adopt
+     * refuses as it does the ring's fd; -1 for none */
+    int32_t          own_fd;
 } lio_handles;
 
 /* The run's one draw of its ring's random source (getrandom on Linux, the

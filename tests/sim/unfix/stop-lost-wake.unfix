@@ -1,0 +1,13 @@
+# stop-lost-wake: A.9's wake. A run with a stopper keeps a read of its
+# eventfd in the kernel at each pass, so that a stop's write ends the
+# run's wait in io_uring_enter, as lio-1's case needs. Taken out: no read
+# armed, so a stop made while the run waits is seen only when the wait
+# ends on its own, at a deadline, or never, as with lio-1's defect.
+@@ src/task.c
+<<<
+    lio_wake_arm(run);
+    bool waking = run->wake_record != LIO_OPS_NIL;
+===
+    (void)lio_wake_arm;   /* A.9's unfix: no read of the eventfd */
+    bool waking = run->wake_record != LIO_OPS_NIL;
+>>>

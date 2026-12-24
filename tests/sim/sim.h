@@ -183,6 +183,21 @@ void sim_at(int64_t at, void (*fn)(void *arg), void *arg);
  * violation, and the program ends. */
 void sim_on_stuck(bool (*fn)(void *arg), void *arg);
 
+/* ===== A.9: the runs' eventfds =====
+ *
+ * fn(arg) is called right after the kernel closes a run's eventfd, as
+ * another thread could act then; and after each nap of the run's, as it
+ * waits for a stop in the middle of its write. sim_event_fd_kept says the
+ * run is to leave its eventfd open (a stop that never ends its write), so
+ * that sim_finish finds no leak in it. sim_stop_writes counts the stops'
+ * writes, and sim_event_fd_open says whether an eventfd of a run's is
+ * open. */
+void sim_on_event_close(void (*fn)(void *arg), void *arg);
+void sim_on_nap(void (*fn)(void *arg), void *arg);
+void sim_event_fd_kept(void);
+uint64_t sim_stop_writes(void);
+bool sim_event_fd_open(void);
+
 /* ===== What it found ===== */
 
 /* Record a break of what the loop must hold to, and say so on stderr */

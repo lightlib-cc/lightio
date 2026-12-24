@@ -25,6 +25,17 @@
  * each case runs and what it checks. With the defect, every case but the
  * handler on lio_loop_run's own thread never returned, and its child died
  * of the watchdog's SIGALRM.
+ *
+ * A.9 ports the cases to lio_run, the new core: a run with a stopper,
+ * whose tasks all sleep for ever, is stopped by lio_stop from another
+ * thread, from a handler on its thread and from one on another, 50 ms
+ * after its start, and must return within 100 ms of the stop, every task
+ * cancelled and none given up. On Linux, where io_uring is (skipped
+ * here), and on a kernel of the test's own (lio-stop-kernel.h), which
+ * waits on the run's eventfd in ppoll(2) as Linux waits on its read, with
+ * real threads and signals, so that the cases' logic runs where io_uring
+ * is not. Without the eventfd's read, a stop could not end the run's wait,
+ * as with the 0.1.x defect.
  */
 
 #include "lio-stop.h"
@@ -55,6 +66,22 @@ static void test_idle_threaded_loop_stops_in_a_netns(void) {
     idle_loop_stops(STOP_THREADED, STOP_IN_A_NETNS);
 }
 
+/* A.9: on lio_run */
+static void idle_run_stops(const lio_ring_kernel *kernel) {
+    stop_run_case(kernel, STOP_FROM_A_THREAD);
+    stop_run_case(kernel, STOP_IN_A_HANDLER_ON_RUNNER);
+    stop_run_case(kernel, STOP_IN_A_HANDLER_ELSEWHERE);
+}
+
+static void test_idle_run_stops(void) {
+    STOP_REQUIRE_RUN();
+    idle_run_stops(NULL);
+}
+
+static void test_idle_run_stops_on_a_kernel_of_the_tests_own(void) {
+    idle_run_stops(&sk_kernel);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -64,5 +91,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_idle_loop_stops_in_a_netns);
     TEST_RUN(test_idle_threaded_loop_stops_on_port_0);
     TEST_RUN(test_idle_threaded_loop_stops_in_a_netns);
+    TEST_RUN(test_idle_run_stops);
+    TEST_RUN(test_idle_run_stops_on_a_kernel_of_the_tests_own);
     return test_main();
 }

@@ -42,6 +42,22 @@
  * probes for io_uring and for network namespaces, and begins each test with
  * STOP_REQUIRE(place): lightio needs io_uring, which qemu-user lacks, and
  * without it each test skips.
+ *
+ * A.9 ports each case to lio_run, the new core: mode STOP_RUN runs
+ * lio_run, with a stopper (stop_stopper) in its options, on the runner,
+ * and stops it with lio_stop(&stop_stopper), from the same sources. Its
+ * main opens a scope, spawns a task that sleeps with LIO_NO_DEADLINE, and
+ * sleeps so too, so that the run, with nothing that could ever wake it but
+ * the stop, waits in the kernel on its eventfd's read. There is no
+ * listener, so no old wake-up to fail (place STOP_NO_NETWORK), and no
+ * threaded form: several runs are several threads, each with a stopper of
+ * its own. Each run must return within STOP_BOUND_NS, as a loop's, with
+ * .error 0 and .value 0, no task given up, and main's sleep must have
+ * ended with LC_ERR_CANCELED, the stop's cancel. stop_run_kernel says
+ * where: NULL for Linux, which needs io_uring (STOP_REQUIRE_RUN), or a
+ * kernel of the test's own (lio-stop-kernel.h), which waits on the
+ * eventfd's read in ppoll(2), so that the logic of each case runs here,
+ * with real threads and signals, where io_uring is not there.
  */
 
 #ifndef LIGHTC_TESTS_REGRESS_LIO_STOP_H
@@ -57,6 +73,7 @@
 #include <lightc/thread.h>
 #include <lightc/time.h>
 #include <stdatomic.h>
+#include "lio-stop-kernel.h"
 
 #define STOP_WORKERS      2
 #define STOP_BOUND_NS     100000000   /* 100 ms */
@@ -67,9 +84,9 @@
 #define STOP_NETNS_PORT   19960
 #define STOP_ITIMER_REAL  0
 
-typedef enum { STOP_SINGLE, STOP_THREADED } stop_mode;
+typedef enum { STOP_SINGLE, STOP_THREADED, STOP_RUN } stop_mode;
 
-typedef enum { STOP_ON_PORT_0, STOP_IN_A_NETNS } stop_place;
+typedef enum { STOP_ON_PORT_0, STOP_IN_A_NETNS, STOP_NO_NETWORK } stop_place;
 
 typedef enum {
     /* The idle loop, STOP_IDLE_MS after its start: */
@@ -103,6 +120,8 @@ typedef struct {
     int32_t wrong_thread;    /* handlers that ran on another thread than meant */
     int32_t old_wake_works;  /* connects to 127.0.0.1 at the loop's port that worked */
     int32_t old_wake_error;  /* why the last one failed */
+    int32_t not_cancelled;   /* STOP_RUN: runs whose main's sleep did not end LC_ERR_CANCELED */
+    int32_t main_error;      /* the last such sleep's error */
 } stop_outcome;
 
 /* The setup steps whose failure the child reports */
@@ -131,6 +150,12 @@ static _Atomic(int64_t) stop_run_start_ns;
 static _Atomic(int64_t) stop_run_return_ns;
 static _Atomic(int32_t) stop_handler_tid;
 
+/* STOP_RUN's: the stopper, the kernel the run is on (NULL for Linux), and
+ * main's sleep's error, -1 until it ends */
+static lio_stopper stop_stopper = LIO_STOPPER_INIT;
+static const lio_ring_kernel *stop_run_kernel;
+static _Atomic(int32_t) stop_main_error;
+
 static void stop_say(const char *text) {
     lc_print_string(TEST_FD, text, lc_string_length(text));
 }
@@ -139,18 +164,48 @@ static void stop_serve_nothing(lio_stream *stream) {
     (void)stream;
 }
 
-/* The handler: gettid and lio_loop_stop are async-signal-safe. */
+/* The stop of the case's mode */
+static void stop_make(void) {
+    if (stop_the_mode == STOP_RUN) lio_stop(&stop_stopper);
+    else lio_loop_stop(stop_loop);
+}
+
+/* The handler: gettid, lio_loop_stop and lio_stop are async-signal-safe. */
 static void stop_in_handler(int signo) {
     (void)signo;
     atomic_store(&stop_handler_tid, lc_kernel_get_thread_id());
-    lio_loop_stop(stop_loop);
+    stop_make();
+}
+
+/* STOP_RUN's main and its task: each sleeps until the stop cancels it */
+static void stop_idle_task(void *arg) {
+    (void)arg;
+    (void)lio_sleep_until(LIO_NO_DEADLINE);
+}
+
+static void stop_idle_main(void *arg) {
+    (void)arg;
+    lio_scope scope;
+    lio_scope_open(&scope);
+    (void)lio_spawn(&scope, stop_idle_task, NULL);
+    atomic_store(&stop_main_error, lio_sleep_until(LIO_NO_DEADLINE).error);
+    (void)lio_scope_close(&scope, LIO_NO_DEADLINE);
 }
 
 static int32_t stop_runner(void *arg) {
     (void)arg;
     atomic_store(&stop_run_start_ns, lc_time_now_monotonic());
-    if (stop_the_mode == STOP_SINGLE) lio_loop_run(stop_loop);
-    else stop_run_result = lio_loop_run_threaded(stop_loop, STOP_WORKERS);
+    if (stop_the_mode == STOP_RUN) {
+        lio_options options = lio_options_default();
+        options.stopper = &stop_stopper;
+        atomic_store(&stop_main_error, -1);
+        stop_run_result = stop_run_kernel != NULL ? lio_run_on(stop_run_kernel, &options, stop_idle_main, NULL)
+                                                  : lio_run(&options, stop_idle_main, NULL);
+    } else if (stop_the_mode == STOP_SINGLE) {
+        lio_loop_run(stop_loop);
+    } else {
+        stop_run_result = lio_loop_run_threaded(stop_loop, STOP_WORKERS);
+    }
     atomic_store(&stop_run_return_ns, lc_time_now_monotonic());
     atomic_store(&stop_returned, 1);
     return 0;
@@ -167,6 +222,19 @@ static int32_t stop_start_runner(lc_thread *runner) {
 
 /* Checks what the run that the runner just finished said of its return. */
 static void stop_check_return(void) {
+    if (stop_the_mode == STOP_RUN) {
+        if (stop_run_result.error != 0) stop_shared->run_error = stop_run_result.error;
+        if (stop_run_result.value != 0) {
+            stop_shared->wrong_count++;
+            stop_shared->last_count = stop_run_result.value;
+        }
+        int32_t main_error = atomic_load(&stop_main_error);
+        if (main_error != LC_ERR_CANCELED) {
+            stop_shared->not_cancelled++;
+            stop_shared->main_error = main_error;
+        }
+        return;
+    }
     int32_t loop_error = lio_loop_error(stop_loop);
     if (loop_error != 0) stop_shared->loop_error = loop_error;
     if (stop_the_mode == STOP_THREADED) {
@@ -201,7 +269,7 @@ static int64_t stop_idle_run(stop_source source, int32_t main_tid) {
         handler_tid = main_tid;
         break;
     default:
-        lio_loop_stop(stop_loop);
+        stop_make();
         break;
     }
     lc_thread_join(&runner);   /* with the defect, for ever: the watchdog ends it */
@@ -222,7 +290,14 @@ static int64_t stop_run_after_stop(void) {
 
 /* One try of the case, on a loop of its own: the time the slowest of its
  * runs took to return, or -1 with the failed step in stop_shared. */
+static int64_t stop_by_source(int32_t main_tid);
+
 static int64_t stop_try(int32_t main_tid) {
+    if (stop_the_mode == STOP_RUN) {
+        int64_t took = stop_by_source(main_tid);
+        if (took < 0 && stop_shared->step == 0) stop_shared->step = STOP_STEP_THREAD;
+        return took;
+    }
     lc_result_ptr made = lio_loop_create_ex();
     if (lc_ptr_is_err(made)) {
         stop_shared->step = STOP_STEP_CREATE;
@@ -248,10 +323,20 @@ static int64_t stop_try(int32_t main_tid) {
         stop_shared->old_wake_error = old_wake.error;
     }
 
+    int64_t took = stop_by_source(main_tid);
+    if (took < 0 && stop_shared->step == 0) stop_shared->step = STOP_STEP_THREAD;
+    lio_loop_destroy(stop_loop);
+    stop_loop = NULL;
+    return took;
+}
+
+/* The runs of the case, stopped as its source says: the time the slowest
+ * took to return, or -1 for a step that failed */
+static int64_t stop_by_source(int32_t main_tid) {
     int64_t took = -1;
     switch (stop_the_source) {
     case STOP_BEFORE_RUN:
-        lio_loop_stop(stop_loop);
+        stop_make();
         took = stop_run_after_stop();
         break;
     case STOP_IN_A_HANDLER_BEFORE:
@@ -261,7 +346,7 @@ static int64_t stop_try(int32_t main_tid) {
         took = stop_run_after_stop();
         break;
     case STOP_KEPT_ONCE: {
-        lio_loop_stop(stop_loop);
+        stop_make();
         int64_t first = stop_run_after_stop();
         int64_t second = first < 0 ? -1 : stop_idle_run(STOP_FROM_A_THREAD, main_tid);
         took = second < 0 ? -1 : (first > second ? first : second);
@@ -271,9 +356,6 @@ static int64_t stop_try(int32_t main_tid) {
         took = stop_idle_run(stop_the_source, main_tid);
         break;
     }
-    if (took < 0 && stop_shared->step == 0) stop_shared->step = STOP_STEP_THREAD;
-    lio_loop_destroy(stop_loop);
-    stop_loop = NULL;
     return took;
 }
 
@@ -310,6 +392,7 @@ static int32_t stop_child(void) {
 }
 
 static const char *stop_mode_name(stop_mode mode) {
+    if (mode == STOP_RUN) return stop_run_kernel != NULL ? "lio_run on a kernel of the test's own" : "lio_run";
     return mode == STOP_SINGLE ? "lio_loop_run" : "lio_loop_run_threaded";
 }
 
@@ -331,7 +414,9 @@ static void stop_say_case(int32_t status) {
     stop_say(stop_mode_name(stop_the_mode));
     stop_say(", ");
     stop_say(stop_source_name(stop_the_source));
-    stop_say(stop_the_place == STOP_ON_PORT_0 ? ", on port 0: " : ", in a network namespace: ");
+    stop_say(stop_the_place == STOP_ON_PORT_0    ? ", on port 0: "
+             : stop_the_place == STOP_IN_A_NETNS ? ", in a network namespace: "
+                                                 : ": ");
     if ((status & 0x7f) != 0) {
         stop_say("no result, the child died of signal ");
         lc_print_signed(TEST_FD, status & 0x7f);
@@ -386,6 +471,14 @@ static void stop_case(stop_mode mode, stop_source source, stop_place place) {
     if (stop_shared->wrong_count != 0) TEST_ASSERT_EQ(stop_shared->last_count, (int64_t)STOP_WORKERS);
     TEST_ASSERT_EQ(stop_shared->wrong_thread, 0);
     TEST_ASSERT_EQ(stop_shared->old_wake_works, 0);   /* the case would not show the defect */
+    TEST_ASSERT_EQ(stop_shared->not_cancelled, 0);    /* STOP_RUN: main's sleep ended otherwise: */
+    if (stop_shared->not_cancelled != 0) TEST_ASSERT_EQ(stop_shared->main_error, LC_ERR_CANCELED);
+}
+
+/* A.9: the case on lio_run, on `kernel`, or on Linux for NULL */
+static void stop_run_case(const lio_ring_kernel *kernel, stop_source source) {
+    stop_run_kernel = kernel;
+    stop_case(STOP_RUN, source, STOP_NO_NETWORK);
 }
 
 /* Whether a network namespace can be made: in a child, as unshare with
@@ -408,6 +501,12 @@ static void stop_probe_netns(void) {
 }
 
 #define STOP_NO_IO_URING "io_uring not available"
+
+/* A.9: skips a test of lio_run on Linux without io_uring */
+#define STOP_REQUIRE_RUN()                                                   \
+    do {                                                                     \
+        if (!stop_have_io_uring) TEST_SKIP(STOP_NO_IO_URING);                \
+    } while (0)
 
 /* Skips the test without io_uring, or in a namespace that cannot be made. */
 #define STOP_REQUIRE(place)                                                  \

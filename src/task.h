@@ -81,7 +81,10 @@ extern const uint64_t lio_run_ops;
  *   grace_ended   waits whose deadline was their grace's end, which ended
  *                 them, LC_ERR_CANCELED
  *   eintr_cut     operations whose -EINTR, after a cancel of the loop's,
- *                 the EINTR rule took as the cancel's cut (below) */
+ *                 the EINTR rule took as the cancel's cut (below)
+ * A.9's:
+ *   wakes         reads of the run's eventfd completed (lio_stop's wake)
+ *   stops         1 once a stop of the run's stopper began its end, else 0 */
 typedef struct {
     uint64_t passes;
     uint64_t ran;
@@ -106,6 +109,9 @@ typedef struct {
     uint64_t graces;
     uint64_t grace_ended;
     uint64_t eintr_cut;
+    /* A.9 */
+    uint64_t wakes;
+    uint64_t stops;
 } lio_run_counts;
 
 /* The running loop's counts: from inside a task, else a panic */
@@ -202,13 +208,56 @@ bool lio_run_close_op(uint32_t record);
  * too, so that the other answer is this one line. */
 #define LIO_EINTR_AFTER_OUR_CANCEL_IS_CUT 1
 
-/* A.6: begin the end of the calling task's run, as A.9's stop will: every
- * task of the run cancelled, the calling one too, and those not ended
- * within the run's stop bound given up (src/task.c, the comment at the
- * top), lio_run then giving their number in .value. It returns at once; a
- * second call does nothing more. From a task of the running loop, else a
- * panic. */
+/* A.6: begin the end of the calling task's run, as a stop does (A.9):
+ * every task of the run cancelled, the calling one too, and those not
+ * ended within the run's stop bound given up (src/task.c, the comment at
+ * the top), lio_run then giving their number in .value. It returns at
+ * once; a second call does nothing more, nor does a stop after it. From a
+ * task of the running loop, else a panic. A stop takes the same path
+ * (src/task.c, "A.9: stopping"), from any thread, through the stopper. */
 void lio_run_end_now(void);
+
+/* A.9: the stopper's protocol, in its steps (src/task.c, "A.9: stopping",
+ * says it whole, and why no stop writes into a closed fd), for lio_stop
+ * and lio_run, and for the tests and the simulator, which run the steps of
+ * a stop on "another thread" between those of a run, in every order.
+ *
+ * A stop: lio_stop_enter marks the stop, and when a run's eventfd is in
+ * the stopper, and this is the stop that marked it, counts the stop as in
+ * its write and gives the fd and the kernel to write it through, true;
+ * lio_stop_write writes it; lio_stop_leave counts the stop out. lio_stop
+ * is the three, the last two only after a true. Each panics with a
+ * stopper not set up with LIO_STOPPER_INIT, and lio_stop_enter with a
+ * copy of a stopper a run holds.
+ *
+ * A run: lio_stopper_take takes the stopper, with the kernel its stops
+ * are to write through, panicking where another run holds it;
+ * lio_stopper_publish puts the run's eventfd in it, and says whether a
+ * stop was made already; lio_stopper_stopped says whether one has been;
+ * lio_stopper_unpublish takes the eventfd out; lio_stopper_writing gives
+ * how many stops are in their write; lio_stopper_give_back clears the
+ * stop and lets the stopper go, for the next run. */
+typedef struct {
+    int32_t                fd;
+    const lio_ring_kernel *kernel;
+} lio_stop_window;
+
+bool lio_stop_enter(lio_stopper *stopper, lio_stop_window *window);
+void lio_stop_write(const lio_stop_window *window);
+void lio_stop_leave(lio_stopper *stopper);
+void lio_stopper_take(lio_stopper *stopper, const lio_ring_kernel *kernel);
+bool lio_stopper_publish(lio_stopper *stopper, int32_t fd);
+bool lio_stopper_stopped(const lio_stopper *stopper);
+void lio_stopper_unpublish(lio_stopper *stopper);
+uint32_t lio_stopper_writing(const lio_stopper *stopper);
+void lio_stopper_give_back(lio_stopper *stopper);
+
+/* A.9: how long the end of a run waits for a stop in the middle of its
+ * write before it leaves the eventfd open rather than close it under the
+ * write, in ns, and the first and the longest nap of that wait */
+#define LIO_STOP_WRITE_WAIT_NS 1000000000LL
+#define LIO_STOP_NAP_FIRST_NS  10000LL
+#define LIO_STOP_NAP_MOST_NS   1000000LL
 
 /* lightio.c's: the key of each thread's current loop, made once, which
  * the 0.1.x loop and the run share. lio_current_ready makes it, and is

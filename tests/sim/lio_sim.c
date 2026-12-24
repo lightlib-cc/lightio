@@ -69,6 +69,11 @@
  * A.6 gives each --tasks seed's run a second part, cancellation, the grace
  * and the end of a run, on a simulation of its own: "A.6: cancellation,
  * the grace, and the end of a run" below says what it does.
+ *
+ * A.9 gives it a third, stopping, a run with a stopper stopped at a
+ * moment of the seed's, on a simulation of its own: "A.9: stopping" below
+ * says what it does. The earlier parts are as they were, so that their
+ * seeds find what they found.
  */
 
 #define _GNU_SOURCE
@@ -1107,11 +1112,414 @@ static int run_cleanup(uint64_t seed, int32_t trace_fd, uint64_t first_hash) {
     return sim_violations() ? 3 : 0;
 }
 
-/* Both parts of a --tasks seed's run: A.7's tasks, then A.6's cleanup */
+/* ===== A.9: stopping =====
+ *
+ * The third part of each --tasks seed's run: lio_run with a stopper in its
+ * options, on the simulated kernel, in a simulation of its own from the
+ * same seed, whose trace begins with the earlier parts' hash. Workers
+ * wait for the stop: sleepers, with a deadline far off (so that the run's
+ * wait in the kernel has a timeout) or none; readers, on peers that stay
+ * silent, through handles. The stop comes, as the seed says:
+ *   S_BEFORE    before the run, once or more, as a SIGTERM handler during a
+ *               program's start: the run is to begin its end before main
+ *               waits, main's first wait, a sleep of 100 s, giving
+ *               LC_ERR_CANCELED at once; then a second run with the same
+ *               stopper must not be stopped: the stop is used once;
+ *   S_WAIT      at a time of the seed's, inside the run's wait in the
+ *               kernel, as from another thread or a signal handler: the
+ *               run must wake for it (lio-1's shape), its first sleeper
+ *               cancelled within S_WAKE_NS of the stop;
+ *   S_STUCK     as the run's wait would last for ever, every worker
+ *               waiting with no deadline: the run must wake for it;
+ *   S_GRACE     while a worker is in its grace, after the first task's
+ *               cancel of their scope: the grace runs on, bounded as ever;
+ *   S_END       during the end that a task began (lio_run_end_now): it
+ *               changes nothing;
+ *   S_TASK      from a task of the run, on the run's own stopper;
+ *   S_CLOSE     as the run, ended on its own, closes its eventfd: the stop
+ *               must find it out of the stopper already, and write
+ *               nothing; and the next run is not stopped;
+ *   S_WRITING   from "another thread" that marks the stop, then is held in
+ *               the middle of its write, which it makes later: at a time
+ *               of the seed's, at a nap of the run's end as it waits for
+ *               it, or never; a ticker task makes the run look at the mark
+ *               every ms. The run must close its eventfd only after that
+ *               write, or, for a write that never comes, leave it open;
+ *   S_WAKE_FAILS the read of the eventfd fails, EBADF: the run ends, every
+ *               worker cancelled, and lio_run gives EBADF.
+ * Where the run's end comes, a worker may ignore its cancel (stubborn),
+ * computing on, and a reader's read may be one the kernel's worker runs
+ * and the cancel cannot cut, as the seed says: the run gives them up at
+ * its bound, with its eventfd's read cancelled and reaped, and its eventfd
+ * closed, all the same.
+ * The model:
+ *   - no worker's wait gives LC_ERR_CANCELED before the stop (or the
+ *     cancel, or the end, or the failed read), and each gives it after;
+ *   - lio_run gives 0 (EBADF for S_WAKE_FAILS), and as .value the tasks
+ *     that never ended: only stubborn ones, readers whose read the cancel
+ *     could not cut, and the tasks that wait for them, and none before the
+ *     end's bound;
+ *   - the kernel's checks: no stop writes into an eventfd that is not
+ *     open (a closed one, whose number may be another file's), the
+ *     eventfd is closed only with no read in flight on it (2.5), and is
+ *     closed at the end, but where the run is to leave it open. */
+
+#define S_MAX      6
+#define S_WAKE_NS  (2 * NS_PER_MS)      /* from a stop to the first sleeper's cancel */
+#define S_FAR_NS   (100000 * NS_PER_MS) /* a deadline the run must not wait for */
+
+enum { S_BEFORE, S_WAIT, S_STUCK, S_GRACE, S_END, S_TASK, S_CLOSE, S_WRITING, S_WAKE_FAILS, S_KINDS };
+enum { S_SLEEPER, S_FOREVER, S_READER, S_WORKER_KINDS, S_STUBBORN = S_WORKER_KINDS };
+enum { S_WRITE_AT, S_WRITE_AT_NAP, S_WRITE_NEVER };
+
+typedef struct {
+    int32_t    kind, conn;
+    lio_handle handle;
+    bool       gracer;          /* S_GRACE: asks for its grace once cancelled */
+    bool       ended;
+    int64_t    cancelled_at;
+} sworker;
+
+static lio_stopper s_stopper = LIO_STOPPER_INIT;
+
+static struct {
+    int32_t  scenario;
+    sworker  w[S_MAX];
+    int32_t  count;
+    int64_t  t0;
+    int64_t  at;                /* the stop's time, or the scope cancel's, or the end's */
+    int64_t  stop_at;           /* when the stop was made, INT64_MAX before */
+    int64_t  cancel_from;       /* when the first reason to cancel came, INT64_MAX before */
+    int64_t  end_from;          /* when the run's end began, by a stop, an end or a failed read */
+    int64_t  first_cancel;      /* when a sleeper first saw LC_ERR_CANCELED */
+    int32_t  write_mode;
+    int64_t  write_at;
+    uint32_t write_nap;
+    bool     entered, written;
+    lio_stop_window window;
+    bool     main_ended, ticker_ended, ender_ended, second;
+    int32_t  main_first;        /* S_BEFORE: main's first wait's error */
+} SS;
+
+static void s_cancel_came(void) {
+    if (SS.cancel_from == INT64_MAX) SS.cancel_from = sim_now();
+}
+
+static void s_stop(void *arg) {
+    (void)arg;
+    sim_trace("stop");
+    if (SS.stop_at == INT64_MAX) SS.stop_at = sim_now();
+    if (SS.end_from == INT64_MAX) SS.end_from = sim_now();
+    s_cancel_came();
+    lio_stop(&s_stopper);
+}
+
+static bool s_stuck(void *arg) {
+    if (SS.scenario != S_STUCK || SS.stop_at != INT64_MAX) return false;
+    s_stop(arg);
+    return true;
+}
+
+/* S_WRITING: the stop's mark, then its write later */
+static void s_enter(void *arg) {
+    (void)arg;
+    sim_trace("stop marked");
+    SS.stop_at = sim_now();
+    if (SS.end_from == INT64_MAX) SS.end_from = sim_now();
+    s_cancel_came();
+    SS.entered = lio_stop_enter(&s_stopper, &SS.window);
+    if (!SS.entered) sim_violation("the first stop of a run with its eventfd published counts no write");
+}
+
+static void s_finish(void *arg) {
+    (void)arg;
+    if (!SS.entered || SS.written) return;
+    SS.written = true;
+    sim_trace("stop writes");
+    lio_stop_write(&SS.window);
+    lio_stop_leave(&s_stopper);
+}
+
+static void s_nap(void *arg) {
+    if (SS.write_mode == S_WRITE_AT_NAP && SS.write_nap > 0 && --SS.write_nap == 0) s_finish(arg);
+}
+
+static void s_closed(void *arg) {
+    if (SS.scenario != S_CLOSE || SS.second) return;
+    uint64_t writes = sim_stop_writes();
+    s_stop(arg);
+    if (sim_stop_writes() != writes) sim_violation("a stop made as the run closes its eventfd writes it");
+}
+
+static void s_cancelled(sworker *w, const char *what, lc_result r) {
+    int32_t i = (int32_t)(w - SS.w);
+    if (r.error != LC_ERR_CANCELED) {
+        sim_violation("worker %d's %s gives %d, %lld, where only a cancel could end it", i, what, r.error,
+                      (long long)r.value);
+        return;
+    }
+    w->cancelled_at = sim_now();
+    if (sim_now() < SS.cancel_from) sim_violation("worker %d's %s is cancelled before any stop or cancel", i, what);
+    if (w->kind != S_READER && sim_now() < SS.first_cancel) SS.first_cancel = sim_now();
+}
+
+/* A worker that ignores its cancel: the run's end gives it up at its bound */
+[[noreturn]] static void s_stubborn(sworker *w) {
+    for (;;) {
+        sim_busy(NS_PER_MS);
+        (void)lio_yield();
+        if (SS.end_from != INT64_MAX && sim_now() > SS.end_from + C_STOP_NS + C_SLACK_NS) {
+            sim_violation("worker %d ignores its cancel, and runs %lld ns past the end's bound", (int)(w - SS.w),
+                          (long long)(sim_now() - SS.end_from - C_STOP_NS));
+            fflush(stdout);
+            exit(3);
+        }
+    }
+}
+
+static void s_worker(void *arg) {
+    sworker *w = arg;
+    int32_t i = (int32_t)(w - SS.w);
+    lc_result r;
+    if (w->kind == S_STUBBORN) s_stubborn(w);
+    if (w->kind == S_READER) {
+        uint8_t buf[64];
+        lio_task_op op = { .opcode = LIO_IORING_OP_READ, .addr = (uint64_t)(uintptr_t)buf, .len = sizeof buf,
+                           .asked = sizeof buf, .on_handle = true, .handle = w->handle };
+        r = lio_task_wait_op(&op, LIO_NO_DEADLINE);
+        s_cancelled(w, "read", r);
+    } else {
+        r = lio_sleep_until(w->kind == S_SLEEPER ? lio_after_ns(S_FAR_NS) : LIO_NO_DEADLINE);
+        s_cancelled(w, "sleep", r);
+    }
+    sim_trace("worker %d: %d", i, r.error);
+    if (w->gracer && lio_grace().error == 0) {
+        int64_t t = sim_now();
+        lc_result g = lio_sleep_until(LIO_NO_DEADLINE);
+        if (g.error != LC_ERR_CANCELED || sim_now() < t + C_GRACE_NS || sim_now() > t + C_GRACE_NS + C_SLACK_NS)
+            sim_violation("worker %d's sleep in its grace gives %d, %lld ns after it began, a stop or not", i,
+                          g.error, (long long)(sim_now() - t));
+    }
+    if (w->kind == S_READER && lio_close(w->handle).error != 0) sim_violation("worker %d's close fails", i);
+    w->ended = true;
+}
+
+static void s_ticker(void *arg) {
+    (void)arg;
+    lc_result r;
+    while ((r = lio_sleep_until(lio_after_ms(1))).error == 0) {
+    }
+    if (r.error != LC_ERR_CANCELED || sim_now() < SS.cancel_from)
+        sim_violation("the ticker's sleep gives %d, before or without a stop", r.error);
+    SS.ticker_ended = true;
+}
+
+static void s_ender(void *arg) {
+    (void)arg;
+    if (lio_sleep_until((lio_deadline){ SS.at }).error != 0) sim_violation("the ender's sleep is cut");
+    s_cancel_came();
+    if (SS.end_from == INT64_MAX) SS.end_from = sim_now();
+    sim_trace("the run's end");
+    lio_run_end_now();
+    SS.ender_ended = true;
+}
+
+static void s_task_stops(void *arg) {
+    if (lio_sleep_until((lio_deadline){ SS.at }).error != 0) sim_violation("the stopping task's sleep is cut");
+    s_stop(arg);
+    SS.ender_ended = true;
+}
+
+static void s_main(void *arg) {
+    (void)arg;
+    if (SS.scenario == S_BEFORE) {
+        int64_t t = sim_now();
+        SS.main_first = lio_sleep_until(lio_after_ns(S_FAR_NS)).error;
+        if (SS.main_first != LC_ERR_CANCELED || sim_now() > t + S_WAKE_NS)
+            sim_violation("a stop made before the run is not kept: main's first sleep gives %d, %lld ns later",
+                          SS.main_first, (long long)(sim_now() - t));
+        SS.main_ended = true;
+        return;
+    }
+    lio_scope scope;
+    lio_scope_open(&scope);
+    for (int32_t i = 0; i < SS.count; i++) {
+        sworker *w = &SS.w[i];
+        if (w->kind == S_READER) {
+            lio_handle_result h = lio_adopt(sim_conn_fd(w->conn));
+            if (h.error != 0) sim_violation("worker %d's adopt gives %d", i, h.error);
+            w->handle = h.value;
+        }
+        if (lc_is_err(lio_spawn(&scope, s_worker, w))) sim_violation("worker %d is not spawned", i);
+    }
+    if (SS.scenario == S_WRITING && lc_is_err(lio_spawn(&scope, s_ticker, NULL)))
+        sim_violation("the ticker is not spawned");
+    if (SS.scenario == S_END && lc_is_err(lio_spawn(&scope, s_ender, NULL))) sim_violation("the ender is not spawned");
+    if (SS.scenario == S_TASK && lc_is_err(lio_spawn(&scope, s_task_stops, NULL)))
+        sim_violation("the stopping task is not spawned");
+    if (SS.scenario == S_GRACE) {
+        if (lio_sleep_until((lio_deadline){ SS.at }).error != 0) sim_violation("main's sleep is cut");
+        s_cancel_came();
+        sim_trace("the scope's cancel");
+        lio_scope_cancel(&scope);
+    }
+    lio_deadline by = LIO_NO_DEADLINE;
+    if (SS.scenario == S_CLOSE) {
+        /* the run ends on its own: the close cancels its tasks at its
+         * deadline, and the stop comes only as the eventfd closes */
+        by = lio_after_ms(1);
+        SS.cancel_from = by.ns;
+    }
+    lc_result closed = lio_scope_close(&scope, by);
+    sim_trace("stopping close: %d %lld", closed.error, (long long)closed.value);
+    SS.main_ended = true;
+}
+
+/* S_BEFORE's and S_CLOSE's second run, on the same stopper, with no stop
+ * of its own: it must not be stopped */
+static void s_second_main(void *arg) {
+    (void)arg;
+    lc_result r = lio_sleep_until(lio_after_ms(5));
+    if (r.error != 0) sim_violation("a run after a stopped one is stopped too: its sleep gives %d", r.error);
+    SS.main_ended = true;
+}
+
+static int run_stopping(uint64_t seed, int32_t trace_fd, uint64_t earlier_hash) {
+    memset(&SS, 0, sizeof SS);
+    s_stopper = (lio_stopper)LIO_STOPPER_INIT;
+    sim_config config = { .seed = seed, .trace_fd = trace_fd, .closes_checked = true, .cancel_interrupts = true };
+    sim_start(&config);
+    for (int i = 0; i < 3; i++) (void)sim_rand();
+    uint64_t pick = sim_below(10);
+    config.work = pick < 4 ? SIM_WORK_ALL : pick < 8 ? SIM_WORK_SOME : SIM_WORK_ONE;
+    config.registers = sim_below(2) ? SIM_REGISTER_7_0 : SIM_REGISTER_6_12;
+    static const int64_t jitters[] = { 0, 1000, 50000 };
+    config.clock_jitter_ns = jitters[sim_below(3)];
+    config.ring_outlives_close = sim_below(4) == 0;
+    config.cancel_interrupts = sim_below(4) != 0;
+    sim_start(&config);
+    for (int i = 0; i < 4; i++) (void)sim_rand();
+    sim_trace("stopping: the earlier parts' trace %016llx", (unsigned long long)earlier_hash);
+
+    SS.t0 = sim_now();
+    SS.scenario = (int32_t)sim_below(S_KINDS);
+    SS.at = SS.t0 + ms(1 + (int64_t)sim_below(300));
+    SS.stop_at = SS.cancel_from = SS.end_from = SS.first_cancel = INT64_MAX;
+    SS.count = 1 + (int32_t)sim_below(S_MAX);
+    /* a stubborn worker, where the run's end comes from something else
+     * than the close of main's scope; and readers the cancel may not cut,
+     * where a stubborn one may be */
+    bool stubborn_ok = SS.scenario == S_WAIT || SS.scenario == S_GRACE || SS.scenario == S_END ||
+                       SS.scenario == S_TASK;
+    bool stubborn = stubborn_ok && SS.count > 1 && sim_below(4) == 0;
+    for (int32_t i = 0; i < SS.count; i++) {
+        sworker *w = &SS.w[i];
+        w->kind = (int32_t)sim_below(S_WORKER_KINDS);
+        if (stubborn && i == SS.count - 1) w->kind = S_STUBBORN;
+        if (w->kind == S_READER && !config.cancel_interrupts && !stubborn_ok) w->kind = S_FOREVER;
+        if (SS.scenario == S_STUCK && w->kind == S_SLEEPER) w->kind = S_FOREVER;
+        if (SS.scenario == S_WAKE_FAILS && w->kind == S_READER) w->kind = S_FOREVER;
+        if (i == 0 && SS.scenario == S_WAIT) w->kind = S_SLEEPER;   /* the one whose wake is timed */
+        w->gracer = SS.scenario == S_GRACE && sim_below(2);
+        w->cancelled_at = INT64_MAX;
+        if (w->kind == S_READER) w->conn = sim_peer_open();   /* silent: it never sends */
+    }
+    switch (SS.scenario) {
+    case S_BEFORE: {
+        uint32_t stops = 1 + (uint32_t)sim_below(3);
+        for (uint32_t k = 0; k < stops; k++) s_stop(NULL);
+        break;
+    }
+    case S_WAIT:
+    case S_GRACE:
+        sim_at(SS.scenario == S_WAIT ? SS.at : SS.at + ms(1 + (int64_t)sim_below(200)), s_stop, NULL);
+        break;
+    case S_END:
+        sim_at(SS.at + ms(1 + (int64_t)sim_below(50)), s_stop, NULL);
+        break;
+    case S_STUCK:
+        sim_on_stuck(s_stuck, NULL);
+        break;
+    case S_WRITING:
+        SS.write_mode = (int32_t)sim_below(3);
+        SS.write_at = SS.at + (int64_t)sim_below((uint64_t)ms(50));
+        SS.write_nap = 1 + (uint32_t)sim_below(4);
+        sim_at(SS.at, s_enter, NULL);
+        if (SS.write_mode == S_WRITE_AT) sim_at(SS.write_at, s_finish, NULL);
+        if (SS.write_mode == S_WRITE_NEVER) sim_event_fd_kept();
+        sim_on_nap(s_nap, NULL);
+        break;
+    case S_WAKE_FAILS:
+        /* the run's first read is its eventfd's */
+        sim_script((sim_fault){ .opcode = LIO_IORING_OP_READ, .conn = -1, .nth = 1, .error = -LC_ERR_BADF });
+        SS.cancel_from = SS.end_from = SS.t0;
+        break;
+    default:
+        break;
+    }
+    sim_on_event_close(s_closed, NULL);
+    sim_trace("stopping: scenario %d workers %d at %lld write %d", SS.scenario, SS.count,
+              (long long)(SS.at - SS.t0), SS.write_mode);
+
+    lio_options options = lio_options_default();
+    options.max_tasks = S_MAX + 2;
+    options.stopper = &s_stopper;
+    lc_result r = lio_run_on(sim_kernel(), &options, s_main, NULL);
+    sim_trace("stopping: lio_run returns %d %lld", r.error, (long long)r.value);
+    int32_t expect = SS.scenario == S_WAKE_FAILS ? LC_ERR_BADF : 0;
+    int64_t alive = !SS.main_ended;
+    if (SS.scenario != S_BEFORE)
+        for (int32_t i = 0; i < SS.count; i++) {
+            const sworker *w = &SS.w[i];
+            if (w->ended) continue;
+            alive++;
+            if (w->kind != S_STUBBORN && (w->kind != S_READER || config.cancel_interrupts))
+                sim_violation("worker %d never ended, though nothing kept it from its cancel", i);
+        }
+    if (r.error != expect || r.value != alive)
+        sim_violation("lio_run gives %d, %lld, where %d, %lld was expected", r.error, (long long)r.value, expect,
+                      (long long)alive);
+    if (r.value > 0 && (SS.end_from == INT64_MAX || sim_now() < SS.end_from + C_STOP_NS))
+        sim_violation("lio_run gave up %lld tasks before the end's bound", (long long)r.value);
+    if (!SS.main_ended && alive == 1) sim_violation("main never ended, and no task kept it");
+    if (SS.scenario == S_WAIT && SS.first_cancel > SS.stop_at + S_WAKE_NS)
+        sim_violation("a stop did not wake the run: its first sleeper was cancelled %lld ns after it (a lost wake)",
+                      (long long)(SS.first_cancel - SS.stop_at));
+    if (SS.scenario == S_STUCK && SS.stop_at == INT64_MAX) sim_violation("the run never waited for its stop");
+    if (SS.scenario == S_WRITING) {
+        bool open = sim_event_fd_open();
+        if (SS.write_mode == S_WRITE_NEVER && !open)
+            sim_violation("the run closed its eventfd with a stop in the middle of its write");
+        if (SS.write_mode != S_WRITE_NEVER && open) sim_violation("the run left its eventfd open");
+        /* the stop's write, if it has not come yet, comes now, late: into
+         * the eventfd the run left open, never into one it closed */
+        s_finish(NULL);
+    }
+    /* The stop is used once: a second run, with no stop of its own */
+    if (SS.scenario == S_BEFORE || SS.scenario == S_CLOSE) {
+        SS.second = true;
+        SS.main_ended = false;
+        lc_result again = lio_run_on(sim_kernel(), &options, s_second_main, NULL);
+        if (again.error != 0 || again.value != 0 || !SS.main_ended)
+            sim_violation("the second run gives %d, %lld", again.error, (long long)again.value);
+    }
+    for (int32_t i = 0; i < SS.count; i++)
+        if (SS.w[i].kind == S_READER && !SS.w[i].ended) sim_conn_given_up(SS.w[i].conn);
+    sim_finish();
+    printf("tasks seed %llu stopping: %s, scenario %d, %d workers, error %d, given up %lld, trace %016llx\n",
+           (unsigned long long)seed, sim_violations() ? "VIOLATED" : "ok", SS.scenario, SS.count, r.error,
+           (long long)r.value, (unsigned long long)sim_trace_hash());
+    fflush(stdout);
+    return sim_violations() ? 3 : 0;
+}
+
+/* The parts of a --tasks seed's run: A.7's tasks, A.6's cleanup, then
+ * A.9's stopping */
 static int run_tasks_all(uint64_t seed, int32_t trace_fd) {
     int first = run_tasks_seed(seed, trace_fd);
     int second = run_cleanup(seed, trace_fd, sim_trace_hash());
-    return first ? first : second;
+    int third = run_stopping(seed, trace_fd, sim_trace_hash());
+    return first ? first : second ? second : third;
 }
 
 /* ===== A.8: handles, on lio_run =====

@@ -40,6 +40,20 @@
  * too. The cut request's -ECANCELED is posted before the cancel's own
  * completion, after it, or as work held, as the seed says.
  *
+ * A.9: the eventfd of a run's stopper. The seam's event_fd makes a real
+ * eventfd, which the kernel knows as the run's: a read of it on the ring
+ * completes once it is readable, as any real fd's does here, and a stop's
+ * write, through the seam's event_write, is checked to name an eventfd of
+ * a run's that is open: a write into one closed, whose number may be
+ * another file's by then, is a violation, the one A.9's protocol rules
+ * out. Its close, through close_file, is checked as a socket's is
+ * (invariant 2.5: no read in flight names it), and then calls the
+ * driver's hook (sim_on_event_close), as another thread might act right
+ * after the close(2) returns. The run's naps, as it waits for a stop in
+ * the middle of its write, move the clock, and call the driver's hook
+ * (sim_on_nap). At the end, every eventfd must be closed, but one the
+ * driver said the run would leave open (sim_event_fd_kept).
+ *
  * A wait with a timeout (IORING_ENTER_EXT_ARG, lio_run's, A.7): it ends at
  * the first of a completion and its timeout, which may be late by the
  * seed's clock jitter at most, never early; at one instant, the
@@ -198,6 +212,16 @@ static struct {
 
     bool (*stuck)(void *arg);
     void  *stuck_arg;
+
+    /* A.9: the runs' eventfds, and the driver's hooks */
+    struct { int32_t fd; bool open; } efds[16];
+    uint32_t efd_count;
+    bool     efd_kept;
+    void   (*on_efd_close)(void *arg);
+    void    *on_efd_close_arg;
+    void   (*on_nap)(void *arg);
+    void    *on_nap_arg;
+    uint64_t naps, stop_writes;
 
     int32_t    accepted;     /* the peer an accept being posted takes, or -1 */
 
@@ -1027,7 +1051,8 @@ static void submit(const lio_uring_sqe *sqe) {
                         .fd = sqe->fd, .addr = sqe->addr, .len = sqe->len, .conn = conn, .submitted = S.now };
         op->fault = fault_for(sqe->opcode, conn);
         if (kind == OP_READ_FD) {
-            if (fd_readable(op->fd)) queue_work(op);
+            /* A.9: a fault of the script's fails it at once */
+            if (op->fault || fd_readable(op->fd)) queue_work(op);
             return;
         }
         sim_conn *c = conn_at(conn);
@@ -1448,7 +1473,19 @@ static void check_close(int32_t fd, int32_t conn) {
                           (unsigned long long)cqes[at & (S.cq_entries - 1)].user_data);
 }
 
+static int32_t efd_open_at(int32_t fd);
+
 static lc_sysret sim_close_file(int32_t fd) {
+    /* A.9: the run's eventfd */
+    int32_t efd = efd_open_at(fd);
+    if (efd >= 0) {
+        if (S.config.closes_checked) check_close(fd, -1);
+        sim_trace("close eventfd %d", efd);
+        S.efds[efd].open = false;
+        int got = close(fd);
+        if (S.on_efd_close) S.on_efd_close(S.on_efd_close_arg);
+        return got < 0 ? -errno : 0;
+    }
     int32_t conn = sim_conn_of_fd(fd);
     if (S.config.closes_checked) check_close(fd, conn);   /* A.8 */
     sim_trace("close peer %d", conn);
@@ -1459,6 +1496,75 @@ static lc_sysret sim_close_file(int32_t fd) {
     (void)close(c->placeholder);
     c->placeholder = -1;
     return 0;
+}
+
+/* A.9: the run's eventfd, a real one, known as the run's */
+static lc_sysret sim_event_fd(void) {
+    if (S.efd_count == sizeof S.efds / sizeof S.efds[0]) return -LC_ERR_MFILE;
+    int fd = eventfd(0, EFD_CLOEXEC);
+    if (fd < 0) return -errno;
+    S.efds[S.efd_count].fd = fd;
+    S.efds[S.efd_count].open = true;
+    sim_trace("eventfd %u", S.efd_count);
+    S.efd_count++;
+    return fd;
+}
+
+static int32_t efd_open_at(int32_t fd) {
+    for (uint32_t i = 0; i < S.efd_count; i++)
+        if (S.efds[i].open && S.efds[i].fd == fd) return (int32_t)i;
+    return -1;
+}
+
+/* A stop's write: into an open eventfd of a run's, or a violation. It
+ * may be called as from a signal handler, inside another of the kernel's
+ * calls, as the driver's hooks run: it keeps errno */
+static lc_sysret sim_event_write(int32_t fd) {
+    int saved = errno;
+    S.stop_writes++;
+    int32_t at = efd_open_at(fd);
+    if (at < 0) {
+        sim_violation("a stop writes into fd %d, which is no open eventfd of a run's: a closed eventfd, whose "
+                      "number may be another file's (A.9)", fd);
+        errno = saved;
+        return -LC_ERR_BADF;
+    }
+    sim_trace("stop writes eventfd %d", at);
+    uint64_t one = 1;
+    lc_sysret got = write(fd, &one, sizeof one) == (ssize_t)sizeof one ? 0 : -errno;
+    errno = saved;
+    return got;
+}
+
+static void sim_nap(int64_t ns) {
+    S.naps++;
+    sim_trace("nap %lld", (long long)ns);
+    advance(S.now + ns);
+    if (S.on_nap) S.on_nap(S.on_nap_arg);
+}
+
+void sim_on_event_close(void (*fn)(void *arg), void *arg) {
+    S.on_efd_close = fn;
+    S.on_efd_close_arg = arg;
+}
+
+void sim_on_nap(void (*fn)(void *arg), void *arg) {
+    S.on_nap = fn;
+    S.on_nap_arg = arg;
+}
+
+void sim_event_fd_kept(void) {
+    S.efd_kept = true;
+}
+
+uint64_t sim_stop_writes(void) {
+    return S.stop_writes;
+}
+
+bool sim_event_fd_open(void) {
+    for (uint32_t i = 0; i < S.efd_count; i++)
+        if (S.efds[i].open) return true;
+    return false;
 }
 
 static const lio_ring_kernel sim_table = {
@@ -1473,6 +1579,9 @@ static const lio_ring_kernel sim_table = {
     .shutdown      = sim_shutdown,
     .close_file    = sim_close_file,
     .enter_timed   = sim_enter_timed,
+    .event_fd      = sim_event_fd,
+    .event_write   = sim_event_write,
+    .nap           = sim_nap,
 };
 
 const lio_ring_kernel *sim_kernel(void) {
@@ -1494,6 +1603,8 @@ static void forget_all(void) {
     free(S.queues);
     free(S.sqes);
     if (S.ring_open) (void)close(S.ring_fd);
+    for (uint32_t i = 0; i < S.efd_count; i++)
+        if (S.efds[i].open) (void)close(S.efds[i].fd);
 }
 
 void sim_start(const sim_config *config) {
@@ -1562,6 +1673,9 @@ void sim_finish(void) {
             sim_violation("the loop is gone, and peer %u's socket was never closed (LIO-shutdown-leak)", i);
     }
     if (S.ring_open) sim_violation("the loop is gone, and its ring was never closed");
+    /* A.9 */
+    for (uint32_t i = 0; i < S.efd_count; i++)
+        if (S.efds[i].open && !S.efd_kept) sim_violation("the run is gone, and its eventfd %u was never closed", i);
     sim_trace("finish enters %llu submitted %llu completed %llu", (unsigned long long)S.counts.enters,
               (unsigned long long)S.counts.submitted, (unsigned long long)S.counts.completed);
 }

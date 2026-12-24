@@ -89,6 +89,27 @@ static lc_sysret lio_linux_close_file(int32_t fd) {
     return lc_kernel_close_file(fd);
 }
 
+/* A.9: the run's eventfd, close-on-exec, and blocking (ring.h says why) */
+static lc_sysret lio_linux_event_fd(void) {
+    return lc_kernel_create_event_fd(0, EFD_CLOEXEC);
+}
+
+/* One write(2) of the count 1, from a buffer on the caller's stack: no
+ * lock, no allocation, nothing of lightc's touched, and lightc keeps no
+ * errno, so that a signal handler may make it, as lio_stop does. It cannot
+ * block: an eventfd's write waits only when it would take the counter past
+ * UINT64_MAX - 1, and a run's eventfd takes one write of a stop's at most
+ * (src/task.c), each read of the run's emptying it. */
+static lc_sysret lio_linux_event_write(int32_t fd) {
+    uint64_t one = 1;
+    return lc_syscall3(SYS_write, fd, (int64_t)(uintptr_t)&one, (int64_t)sizeof one);
+}
+
+static void lio_linux_nap(int64_t ns) {
+    lc_timespec duration = { .seconds = ns / 1000000000LL, .nanoseconds = ns % 1000000000LL };
+    (void)lc_kernel_sleep(&duration);
+}
+
 /* lightc's lc_kernel_io_ring_enter passes its last two arguments as 0, so
  * the enter with IORING_ENTER_EXT_ARG is made by the raw system call: no
  * signal mask, and the timeout, which the kernel copies as the enter
@@ -113,6 +134,9 @@ const lio_ring_kernel lio_ring_linux = {
     .shutdown      = lio_linux_shutdown,
     .close_file    = lio_linux_close_file,
     .enter_timed   = lio_linux_enter_timed,
+    .event_fd      = lio_linux_event_fd,
+    .event_write   = lio_linux_event_write,
+    .nap           = lio_linux_nap,
 };
 
 /* The calls beside the ring: the kernel's table's, or Linux's own where it
@@ -138,6 +162,18 @@ void lio_ring_shutdown(const lio_ring *ring, int32_t fd) {
 
 void lio_ring_close_file(const lio_ring *ring, int32_t fd) {
     (void)(ring->kernel->close_file ? ring->kernel->close_file : lio_linux_close_file)(fd);
+}
+
+lc_sysret lio_ring_event_fd(const lio_ring *ring) {
+    return (ring->kernel->event_fd ? ring->kernel->event_fd : lio_linux_event_fd)();
+}
+
+lc_sysret lio_ring_event_write(const lio_ring_kernel *kernel, int32_t fd) {
+    return (kernel != NULL && kernel->event_write ? kernel->event_write : lio_linux_event_write)(fd);
+}
+
+void lio_ring_nap(const lio_ring *ring, int64_t ns) {
+    (ring->kernel->nap ? ring->kernel->nap : lio_linux_nap)(ns);
 }
 
 /* ========================================================================

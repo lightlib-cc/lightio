@@ -60,3 +60,13 @@ grace-bound                 t4  outlives the grace
 eintr-cut                   t27 gives LC_ERR_INTR
 ring-failure-panic          t12 io_uring_enter failed
 ring-failure-sleeps         t482 with nothing of its in the kernel
+
+# A.9: stopping (lio_sim --tasks' third part). The read of the eventfd
+# taken out, a stop during the run's wait is lost; the stop's mark cleared
+# as the run takes the stopper, a stop before the run is lost; the eventfd
+# closed before it is out of the stopper, or with a stop in its write, a
+# stop writes into a closed fd.
+stop-lost-wake              t20 (a lost wake)
+stop-not-sticky             t2  a stop made before the run is not kept
+stop-close-published        t14 which is no open eventfd of a run's
+stop-close-in-write         t1  which is no open eventfd of a run's

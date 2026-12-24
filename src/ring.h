@@ -128,6 +128,23 @@ typedef struct {
      * on past a deadline. Reached through lio_ring_wait below. */
     lc_sysret (*enter_timed)(int32_t fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags,
                              const lio_timespec *timeout);
+
+    /* A.9: the eventfd of a run that has a stopper (src/task.c, "A.9:
+     * stopping"), which the run reads through its ring and lio_stop writes,
+     * from any thread or a signal handler: eventfd2(0, EFD_CLOEXEC), which
+     * blocks, as io_uring completes a read of a non-blocking fd with
+     * -EAGAIN at once rather than wait for it to be readable; write(fd, 1),
+     * 8 bytes, in one system call, which lio_stop makes and which so must
+     * be async-signal-safe, touching nothing but the fd; and a pause of the
+     * run's thread for about ns, nanosleep(2) once, as the run waits for a
+     * stop in the middle of its write before it closes the eventfd, which
+     * a simulated kernel takes as time passing. The eventfd is closed by
+     * close_file. Each may be NULL, as in a table of a test's own that
+     * names none: the kernel's own call is made then. Reached through
+     * lio_ring_event_fd, lio_ring_event_write and lio_ring_nap below. */
+    lc_sysret (*event_fd)(void);
+    lc_sysret (*event_write)(int32_t fd);
+    void (*nap)(int64_t ns);
 } lio_ring_kernel;
 
 /* The kernel's own calls */
@@ -315,6 +332,15 @@ int64_t lio_ring_now(const lio_ring *ring);
 lc_sysret lio_ring_random(const lio_ring *ring, void *buffer, size_t length);
 void lio_ring_shutdown(const lio_ring *ring, int32_t fd);
 void lio_ring_close_file(const lio_ring *ring, int32_t fd);
+
+/* A.9: the eventfd of a run's stopper, through the ring's kernel or
+ * Linux's own (lio_ring_kernel): a new one, its fd or -errno; one write of
+ * 1 to it, through `kernel`, as lio_stop has no ring, but the kernel the
+ * run published to it, 0 or -errno, async-signal-safe on Linux's own; and
+ * a nap of about ns. */
+lc_sysret lio_ring_event_fd(const lio_ring *ring);
+lc_sysret lio_ring_event_write(const lio_ring_kernel *kernel, int32_t fd);
+void lio_ring_nap(const lio_ring *ring, int64_t ns);
 
 /* lightio.c's, for its tests: a loop as lio_loop_create_ex makes one, on
  * kernel, and the counts of its run's passes, of its ring's enters and of

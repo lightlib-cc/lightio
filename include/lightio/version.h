@@ -127,4 +127,9 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
  * a run's table of operations and ring sized from its max_tasks */
 #define LIO_HAS_LIMITS           20099
 
+/* A.9: lio_stopper, LIO_STOPPER_INIT, LIO_STOPPER_MARK and lio_stop, and
+ * lio_options' stopper: a run stopped from any thread or signal handler,
+ * a stop made before the run kept for it */
+#define LIO_HAS_STOPPER          20099
+
 #endif /* LIGHTIO_VERSION_H */

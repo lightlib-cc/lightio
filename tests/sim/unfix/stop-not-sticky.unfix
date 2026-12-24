@@ -1,0 +1,11 @@
+# stop-not-sticky: A.9's sticky stop. A stop made before the run, as by a
+# SIGTERM handler during a program's start, is kept in the stopper's word
+# and ends the run as it begins, as lio-5's case needs. Taken out: the run
+# clears the stop's mark as it takes the stopper, so the stop is lost, as
+# with lio-5's defect.
+@@ src/task.c
+<<<
+    } while (!lio_word_swap(s, &word, word | STOPPER_TAKEN));
+===
+    } while (!lio_word_swap(s, &word, (word | STOPPER_TAKEN) & ~STOPPER_STOP));   /* A.9's unfix */
+>>>
