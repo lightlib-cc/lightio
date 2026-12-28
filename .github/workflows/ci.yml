@@ -76,6 +76,54 @@ jobs:
       - name: Test
         run: ninja test
 
+  # The hosted lane on both arches (V.1): the loop on the simulated kernel
+  # of tests/sim/, which stands under the ring's seam in place of Linux and
+  # completes, from a seed, in any order, late, in pieces or with an error;
+  # built with clang against glibc under ASan and UBSan, with every check
+  # fatal, and each coroutine stack announced to ASan at each switch.
+  # ninja hosted-test runs tests/sim/run.sh: a run repeats exactly from its
+  # seed, the loop passes a sweep of 1,000 seeds, and each past defect of
+  # tests/sim/proofs is found from its seed once its fix is taken out. No
+  # io_uring is needed, so the cell runs where the kernel has none.
+  hosted:
+    name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} clang hosted (the simulated kernel under ASan and UBSan)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      CC: clang
+      CFLAGS: -Werror
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          submodules: true
+          persist-credentials: false
+      # clang, and compiler-rt's runtimes, which hold the sanitizers.
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightio-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+      # ASan's runtime has trouble when the kernel places mappings with more
+      # than 28 random bits, as the aarch64 runners' does. This prints how
+      # many there are, then lowers them.
+      - name: Fewer random bits for the sanitizers
+        run: |
+          sudo sysctl vm.mmap_rnd_bits
+          sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Build
+        run: |
+          clang --version | head -n 1
+          ./configure hosted
+          ninja
+      # A step that fails prints the end of its log, of build/sim/.
+      - name: Run the simulation
+        run: ninja hosted-test
+
   # Each public header alone, with each compiler, as C23 and as C17: GCC 14,
   # GCC 13 (the runner's gcc, which compiles as C23 only), clang, and on
   # x86_64 the aarch64 cross compiler. Then src/lightio_kernel.h against
@@ -111,3 +159,7 @@ jobs:
         run: sh ci/headers.sh ${{ matrix.compilers }}
       - name: ABI
         run: sh ci/abi-check.sh ${{ matrix.compilers }}
+      # Every SQE's user_data is written by the table of operations alone
+      # (design.md, invariant 3.1).
+      - name: One writer of user_data
+        run: sh ci/user-data.sh
