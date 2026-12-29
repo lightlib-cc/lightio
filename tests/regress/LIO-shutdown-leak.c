@@ -34,12 +34,23 @@
  * given up; each client see its connection closed within CLOSED_MS; and
  * the process hold the fds and the VmSize it held before, around a second
  * round. These need lio_run's io_uring (Linux 6.1), and skip without it.
+ *
+ * These two measure the process once lightc's heap has given back what it
+ * keeps for reuse (lc_heap_collect, then lc_heap_trim(0)). A first round
+ * does not settle that for them as it does above: WORKERS runs free their
+ * tables at once, on a thread each, and which of those mappings the
+ * large-block cache then holds, and which of them a later, smaller request
+ * took and cut, depends on the order the threads came in. A round with no
+ * leak left the process up to 768 kB larger than the one before it, or
+ * 288 kB smaller. With the heap's own share given back, what is left is
+ * what the runs still have mapped, and that must be nothing.
  */
 
 #include "test.h"
 #include "../../src/task.h"
 #include <lightio/lightio.h>
 #include <lightc/async.h>
+#include <lightc/heap.h>
 #include <lightc/io.h>
 #include <lightc/socket.h>
 #include <lightc/syscall.h>
@@ -107,6 +118,15 @@ static held measure(void) {
     return now;
 }
 
+/* The same, once the heap has given back what it keeps for reuse: the
+ * calling thread's empty pages, those of the threads that have exited, and
+ * the whole of the large-block cache. */
+static held settled(void) {
+    (void)lc_heap_collect();
+    (void)lc_heap_trim(0);
+    return measure();
+}
+
 static void say_held(const char *when, held h) {
     say(when);
     say_number(": fds ", h.fds);
@@ -159,8 +179,18 @@ static int32_t served_client(uint16_t port) {
     struct { int64_t seconds, microseconds; } wait = { REPLY_WAIT_MS / 1000, 0 };
     (void)lc_socket_set_option(fd, LC_SOL_SOCKET, SO_RCVTIMEO_OPT, &wait, sizeof wait);
     char reply[8];
-    lc_result got = lc_is_ok(lc_socket_send(fd, "ping", 4)) ? lc_socket_receive(fd, reply, sizeof reply)
-                                                            : lc_err(LC_ERR_IO);
+    lc_result got = lc_err(LC_ERR_IO);
+    if (lc_is_ok(lc_socket_send(fd, "ping", 4))) {
+        /* A receive that has a timeout answers EINTR, where one without
+         * would start again unseen, when the kernel has work for this
+         * thread to run on its way out of the call. The end of a ring is
+         * such work: the kernel does it a moment after the ring's last
+         * close, and tells the thread that closed it, as this one did at
+         * the end of the round before, in lio_loop_destroy. So the receive
+         * is made again; a ring ends once. */
+        do got = lc_socket_receive(fd, reply, sizeof reply);
+        while (got.error == LC_ERR_INTR);
+    }
     if (lc_is_err(got) || got.value != 4 || !lc_string_equal(reply, 4, "ping", 4)) {
         lc_socket_close(fd);
         return -1;
@@ -401,7 +431,7 @@ static round_seen task_round(int32_t runs, int32_t *cancelled) {
     seen.closed = closed_clients(clients);
     for (int32_t i = 0; i < CLIENTS; i++)
         if (clients[i] >= 0) lc_socket_close(clients[i]);
-    seen.returned = measure();
+    seen.returned = settled();
     *cancelled = atomic_load(&tasks_cancelled);
     seen.ok = true;
     return seen;
@@ -409,13 +439,13 @@ static round_seen task_round(int32_t runs, int32_t *cancelled) {
 
 static void tasks_release_open_connections(int32_t runs) {
     int32_t cancelled[2] = { -1, -1 };
-    held start = measure();
+    held start = settled();
     round_seen first = task_round(runs, &cancelled[0]);
     TEST_REQUIRE(first.ok);
-    held before = measure();
+    held before = settled();
     round_seen second = task_round(runs, &cancelled[1]);
     TEST_REQUIRE(second.ok);
-    held after = measure();
+    held after = settled();
 
     say_held("  before the first round", start);
     say_held("  before the second", before);

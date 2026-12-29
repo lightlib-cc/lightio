@@ -392,7 +392,8 @@ static void grow(void **buffer, uint32_t *capacity, uint32_t need, size_t unit) 
 
 uint32_t sim_peer_received(int32_t conn, uint8_t *out, uint32_t max) {
     sim_conn *c = conn_at(conn);
-    if (out) memcpy(out, c->out, c->out_length < max ? c->out_length : max);
+    uint32_t length = c->out_length < max ? c->out_length : max;
+    if (out && length) memcpy(out, c->out, length);   /* c->out is NULL until the peer is sent something */
     return c->out_length;
 }
 

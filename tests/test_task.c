@@ -2745,7 +2745,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_task_a_deep_recursion_faults_on_the_guard);
     TEST_RUN(test_task_a_frame_larger_than_the_guard_faults);
     TEST_RUN(test_task_a_debug_build_measures_how_deep_each_stack_went);
-    TEST_RUN(test_task_100000_tasks_spawn_and_end_with_no_growth);
+    /* 100,000 stacks mapped and unmapped: 5 s of a debug build on a laptop,
+     * which is too near the 10 s of the others for a runner that is busy */
+    TEST_RUN_TIMEOUT(test_task_100000_tasks_spawn_and_end_with_no_growth, 60000);
     TEST_RUN_TIMEOUT(test_task_a_pass_costs_the_same_with_10_or_10000_idle_tasks, 60000);
     TEST_RUN(test_task_two_threads_run_a_loop_each);
     TEST_RUN(test_task_run_on_linux_runs_or_says_why_not);
