@@ -185,9 +185,10 @@ static int32_t served_client(uint16_t port) {
          * would start again unseen, when the kernel has work for this
          * thread to run on its way out of the call. The end of a ring is
          * such work: the kernel does it a moment after the ring's last
-         * close, and tells the thread that closed it, as this one did at
-         * the end of the round before, in lio_loop_destroy. So the receive
-         * is made again; a ring ends once. */
+         * close, and tells the thread that made the ring, whichever one
+         * closed it. This thread made the loop's ring in the round before,
+         * and closed it at that round's end, in lio_loop_destroy. So the
+         * receive is made again; a ring ends once. */
         do got = lc_socket_receive(fd, reply, sizeof reply);
         while (got.error == LC_ERR_INTR);
     }

@@ -1143,6 +1143,36 @@ static void test_task_a_scope_in_a_frame_that_returned_stops_the_program(void) {
     (void)run(NULL, uses_a_returned_frame, NULL);
 }
 
+/* The same once the frames of later calls have written over the scope:
+ * where a scope lies tells that its frame returned, not what is left of
+ * it. The frame that returns is some 2 kB down the stack, further than
+ * the frames of lio_spawn reach, so that the scope's first word, where
+ * its check word is, stays as it was; the other words are written here,
+ * in a frame above, with no call, whose own frame would lie over them. A
+ * spawn that returns took the scope for an open one, and the test then
+ * ends otherwise than by the panic it is to end by, which a task that
+ * ends with a scope open would raise too. */
+[[gnu::noinline]] static void opens_far_down_in_a_frame_that_returns(void) {
+    volatile uint8_t gap[2048];
+    gap[0] = 1;
+    opens_in_a_frame_that_returns();
+    gap[sizeof gap - 1] = gap[0];   /* after the call, which is then no tail call */
+}
+
+static void uses_a_returned_frame_written_over(void *arg) {
+    (void)arg;
+    opens_far_down_in_a_frame_that_returns();
+    volatile uint64_t *words = (volatile uint64_t *)returned_scope;
+    for (size_t i = 1; i < sizeof(lio_scope) / sizeof(uint64_t); i++) words[i] = ~(uint64_t)0;
+    (void)lio_spawn(returned_scope, nothing, NULL);
+    lc_kernel_exit(1);
+}
+
+static void test_task_a_scope_in_a_returned_frame_that_was_written_over_stops_the_program(void) {
+    dies();
+    (void)run(NULL, uses_a_returned_frame_written_over, NULL);
+}
+
 /* ===== The record of a task's operation: invariants 2.1, 2.3 and 6.4 =====
  *
  * These give a task a record of the run's table by hand, as a module may,
@@ -2769,6 +2799,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_task_a_scope_opened_twice_stops_the_program);
     TEST_RUN(test_task_a_copied_scope_stops_the_program);
     TEST_RUN(test_task_a_scope_in_a_frame_that_returned_stops_the_program);
+    TEST_RUN(test_task_a_scope_in_a_returned_frame_that_was_written_over_stops_the_program);
 
     TEST_RUN(test_task_a_task_resumes_once_its_operation_is_done);
     TEST_RUN(test_task_a_resume_with_a_completion_due_stops_the_program);

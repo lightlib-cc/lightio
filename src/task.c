@@ -425,32 +425,42 @@ static uintptr_t lio_saved_sp(const lio_task *t) {
 #endif
 }
 
+/* Whether `at` lies in the stack of the task `task` below where that
+ * stack now goes, `sp`: then it is in a frame that has returned, and the
+ * memory there is no frame's, or another's. Nothing at `at` is read. */
+static bool lio_below(const lio_run_loop *run, uint32_t task, const void *at, uintptr_t sp) {
+    const lio_task *t = &run->tasks[task];
+    uintptr_t low = (uintptr_t)t->map + run->guard, high = (uintptr_t)t->map + t->map_size;
+    uintptr_t a = (uintptr_t)at;
+    return a >= low && a < high && a < sp;
+}
+
 /* Whether the scope `s`, which is open, lies in the stack of its opener
  * below where that stack now goes, `sp`: then the frame that held it has
  * returned, and its memory is another frame's. */
 static bool lio_frame_gone(const lio_run_loop *run, const lio_scope_state *s, uintptr_t sp) {
     uint32_t opener = s->opener & SCOPE_OPENER;
     if (opener == NIL24) return false;
-    const lio_task *t = &run->tasks[opener];
-    uintptr_t low = (uintptr_t)t->map + run->guard, high = (uintptr_t)t->map + t->map_size;
-    uintptr_t at = (uintptr_t)s;
-    return at >= low && at < high && at < sp;
+    return lio_below(run, opener, s, sp);
 }
 
 #define LIO_NOT_OPEN(name) name ": the scope is not open: never opened, closed already, of another loop, " \
                                 "or in a frame that has returned"
 
-/* The open scope of this run at `scope`, or a panic with `misuse`. Its
- * check word must be its own, and, when its opener is the calling task,
- * it must lie above `frame`, the frame of the public call that was given
- * it: a scope below that is in a frame that has returned. A frame that
- * returned and whose memory the caller's own frames now hold cannot be
- * told from a live one this way; ASan's stack-use-after-return can. */
+/* The open scope of this run at `scope`, or a panic with `misuse`. Where
+ * it lies is asked before what it holds: a scope in the calling task's
+ * stack below `frame`, the frame of the public call that was given it, is
+ * in a frame that has returned, and the frames of this call may by now
+ * have written over any word of it, the one that names its opener among
+ * them, so none is read to tell. Then its check word must be its own. A
+ * frame that returned and whose memory the caller's own frames now hold
+ * cannot be told from a live one this way; ASan's stack-use-after-return
+ * can. */
 static lio_scope_state *lio_scope_get(lio_run_loop *run, lio_scope *scope, uintptr_t frame, const char *misuse) {
     if (scope == NULL) lc_panic(misuse);
     lio_scope_state *s = (lio_scope_state *)scope;
+    if (lio_below(run, run->current, s, frame)) lc_panic(misuse);
     if (s->check != lio_check_word(run, s)) lc_panic(misuse);
-    if ((s->opener & SCOPE_OPENER) == run->current && lio_frame_gone(run, s, frame)) lc_panic(misuse);
     return s;
 }
 
