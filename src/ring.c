@@ -495,6 +495,16 @@ lc_sysret lio_ring_wait(lio_ring *ring, int64_t timeout_ns) {
     if (got == -LC_ERR_AGAIN || got == -LC_ERR_BUSY) {
         ring->enters++;
         (void)ring->kernel->enter(ring->fd, 0, 0, LIO_IORING_ENTER_GETEVENTS);
+        /* Nothing posted: wait, as the refused enter did not, a while at
+         * most, so that a kernel that refuses again and again is asked
+         * again within a bound, not at once, which spins */
+        if (timeout_ns != 0 && lio_ring_ready(ring) == 0 && ring->kernel->enter_timed != NULL) {
+            int64_t wait = timeout_ns < 0 || timeout_ns > LIO_RING_REFUSED_WAIT_NS ? LIO_RING_REFUSED_WAIT_NS
+                                                                                  : timeout_ns;
+            lio_timespec refused = { .tv_sec = wait / 1000000000, .tv_nsec = wait % 1000000000 };
+            ring->enters++;
+            (void)ring->kernel->enter_timed(ring->fd, 0, 1, LIO_IORING_ENTER_GETEVENTS, &refused);
+        }
     }
     if (got == -LC_ERR_TIME || got == -LC_ERR_AGAIN || got == -LC_ERR_BUSY) return 0;
     return got < 0 ? got : 0;

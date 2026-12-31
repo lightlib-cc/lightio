@@ -67,3 +67,8 @@ xm-wait-swallows-errors gating
 # A.6: LIO-no-cleanup's first test runs on a kernel of its own, through the
 # ring's seam; its others need io_uring, the last only in faultinject.
 LIO-no-cleanup          gating
+# V.3: LIO-refused-spin and LIO-cancel-unstaged run on a kernel of their
+# own, through the ring's seam (tests/regress/lio-fault-kernel.h, which
+# tests/test_fault.c uses too).
+LIO-refused-spin        gating
+LIO-cancel-unstaged     gating

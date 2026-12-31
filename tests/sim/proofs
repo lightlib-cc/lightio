@@ -32,7 +32,7 @@ LIO-shutdown-leak           1  (LIO-shutdown-leak)
 # deadlines, so that the checks of design.md's 5.2 and 5.3, the run's own
 # and lio_sim --tasks's model, are seen to find its break. A seed written
 # tN is seed N of lio_sim --tasks.
-tasks-deferred-work        t12 (LIO-deferred-work)
+tasks-deferred-work        t69 (LIO-deferred-work)
 tasks-one-result           t2  where the peer sent
 tasks-no-timeout           t1  the loop waits for ever
 tasks-heap-order           t1  a deadline fired after a later one

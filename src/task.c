@@ -1460,6 +1460,13 @@ static void lio_pass(lio_run_loop *run) {
         int64_t first = run->tasks[run->heap[0]].deadline;
         timeout = first > run->now ? first - run->now : 0;
     }
+    /* Cancels that could not be staged, the submission queue full and the
+     * kernel refusing the enter that would make room: a wait bounded, so
+     * that the next pass stages them, the enter having submitted what
+     * filled the queue, rather than one that only their completions, not
+     * yet asked for, could end */
+    if (run->cancel_head != NIL && (timeout < 0 || timeout > LIO_RING_REFUSED_WAIT_NS))
+        timeout = LIO_RING_REFUSED_WAIT_NS;
     /* A.6: and no later than the end's bound */
     if (run->ending && timeout != 0) {
         int64_t left = run->end_by > run->now ? run->end_by - run->now : 0;

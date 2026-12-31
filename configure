@@ -731,6 +731,12 @@ build \$builddir/test_limits: link \$builddir/test_limits.o | ${LINK_DEPS}
 build \$builddir/test_stop.o: cc tests/test_stop.c
   cflags = \$cflags \$test_cflags
 build \$builddir/test_stop: link \$builddir/test_stop.o | ${LINK_DEPS}
+# V.3: each system call and each completion failing in turn: on a kernel
+# of the suite's own in every mode; on Linux, with seccomp filters, where
+# io_uring is; and with lightc's fault rules in ./configure faultinject
+build \$builddir/test_fault.o: cc tests/test_fault.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_fault: link \$builddir/test_fault.o | ${LINK_DEPS}
 
 # --- The regress programs of tests/regress/manifest ---
 
@@ -754,12 +760,12 @@ build \$builddir/bench_echo: link \$builddir/bench_echo.o | ${LINK_DEPS}
 
 # --- What ninja and ninja test do ---
 
-build test: run_tests \$builddir/test_lightio \$builddir/test_ring \$builddir/test_ops \$builddir/test_task \$builddir/test_handle \$builddir/test_limits \$builddir/test_stop${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
+build test: run_tests \$builddir/test_lightio \$builddir/test_ring \$builddir/test_ops \$builddir/test_task \$builddir/test_handle \$builddir/test_limits \$builddir/test_stop \$builddir/test_fault${REGRESS_GATING} \$builddir/lightio_test | ${LIGHTC}/tests/run.sh \$builddir/abi_tag.ok
 ${REGRESS_EDGE}
 ${PENDING_EDGE}
 build bench: run_benchmarks \$builddir/bench_echo
 
-build all: phony \$builddir/liblightio.a \$builddir/test_lightio \$builddir/test_ring \$builddir/test_ops \$builddir/test_task \$builddir/test_handle \$builddir/test_limits \$builddir/test_stop${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
+build all: phony \$builddir/liblightio.a \$builddir/test_lightio \$builddir/test_ring \$builddir/test_ops \$builddir/test_task \$builddir/test_handle \$builddir/test_limits \$builddir/test_stop \$builddir/test_fault${REGRESS_GATING}${REGRESS_PENDING} \$builddir/lightio_test \$builddir/lightio_echo \$builddir/lightio_http \$builddir/bench_echo
 default all
 EOF
 

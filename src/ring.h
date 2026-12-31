@@ -289,10 +289,18 @@ lc_sysret lio_ring_submit_and_wait(lio_ring *ring);
  * when it waited, the wait ran out (-ETIME), the kernel refused to submit
  * for now (EAGAIN, EBUSY: as lio_ring_submit_and_wait, one more enter
  * then runs the work held, so that completions that free what the kernel
- * lacked are posted), or it made no enter; else the -errno of the enter,
+ * lacked are posted; and, when none is posted and the wait was to be one,
+ * a third waits, submitting nothing, for one completion, for at most
+ * LIO_RING_REFUSED_WAIT_NS or timeout_ns, the shorter, so that a kernel
+ * that refuses for a long time, as Linux while it cannot allocate a
+ * request, is asked again within that bound, not at once), or it made no
+ * enter; else the -errno of the enter,
  * as -EINTR for a signal, which the caller waits out. The kernel's table
  * must take IORING_ENTER_EXT_ARG (lio_ring_kernel). */
 #define LIO_RING_WAIT_MAX_NS (86400LL * 1000000000LL)
+/* The longest wait of lio_ring_wait after the kernel refused to submit:
+ * 10 ms */
+#define LIO_RING_REFUSED_WAIT_NS (10LL * 1000000LL)
 lc_sysret lio_ring_wait(lio_ring *ring, int64_t timeout_ns);
 
 /* The completions waiting in the completion queue. Stops the program with
