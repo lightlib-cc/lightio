@@ -134,7 +134,8 @@
  * run took the stopper is found as the run puts its eventfd in it, and
  * ends the run before main has run. As the run returns, the read, if in
  * flight, is cancelled and reaped, within stop_ns (or left ABANDONED, the
- * run's memory and the eventfd kept for ever, rule 2, where it cannot be);
+ * run's memory and the eventfd kept for ever, rule 2, where it cannot be;
+ * an enter that fails for good under that cancel gives lio_run its errno);
  * then the eventfd is taken out of the stopper, the run waits for a stop in
  * the middle of its write, and only then closes the eventfd, and lets the
  * stopper go, its mark cleared.
@@ -1371,7 +1372,11 @@ static void lio_take(lio_run_loop *run) {
  * taken as a pass takes them. Where that cannot be, on a ring that failed,
  * whose kernel takes no enter, or past the bound, the read stays, to be
  * left ABANDONED with the tasks' (2.4), and the loop's memory, into which
- * it would write, and the eventfd stay for ever (rule 2). */
+ * it would write, and the eventfd stay for ever (rule 2). An enter that
+ * fails here with an error no wait can pass is the ring's failure as one
+ * of a pass is (lio_ring_failed), but with no task left to end: its errno
+ * is kept, for lio_run's .error, so that the program is told of what
+ * stays. */
 static void lio_wake_cancel(lio_run_loop *run) {
     uint32_t index = run->wake_record;
     if (index == LIO_OPS_NIL) return;
@@ -1387,7 +1392,10 @@ static void lio_wake_cancel(lio_run_loop *run) {
             if (now >= until) break;
             lc_sysret entered = lio_ring_wait(&run->ring, until - now);
             lio_take(run);
-            if (entered < 0 && entered != -LC_ERR_INTR) break;
+            if (entered < 0 && entered != -LC_ERR_INTR) {
+                if (run->failed == 0) run->failed = (int32_t)-entered;
+                break;
+            }
         }
     }
     if (run->wake_record != LIO_OPS_NIL) run->wake_kept = true;
@@ -1781,9 +1789,10 @@ lc_result lio_run_on(const lio_ring_kernel *kernel, const lio_options *options, 
      * and the stopper let go, before lio_run returns */
     if (run->stopper != NULL) lio_wake_close(run);
     lio_ring_close(&run->ring);
-    /* A.6: the errno of an enter that failed for good, and the tasks given
-     * up, before the run's memory goes; A.9: or the errno of the read of
-     * the eventfd, which ended the run. The memory stays, for ever, where
+    /* A.6: the errno of an enter that failed for good, in a pass or, A.9,
+     * under the cancel of the eventfd's read, and the tasks given up,
+     * before the run's memory goes; A.9: or the errno of the read of the
+     * eventfd, which ended the run. The memory stays, for ever, where
      * that read's last completion could not be confirmed (rule 2) */
     int32_t failed = run->failed != 0 ? run->failed : run->wake_error;
     if (!run->wake_kept) lio_run_free(run);

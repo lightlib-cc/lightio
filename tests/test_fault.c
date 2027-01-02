@@ -51,7 +51,9 @@
  *     handle whose task was given up with its read in flight (2.4), the
  *     run's eventfd, with its memory, where an enter that failed for good
  *     left the eventfd's read in the kernel's hands (rule 2), and those
- *     whose close(2) the fault itself withheld;
+ *     whose close(2) the fault itself withheld; and a run that keeps its
+ *     eventfd says so: lio_run's .error is that enter's errno, whether it
+ *     failed in a pass or, main ended, under the cancel of the read;
  *   - no mapping is left: each task's stack that ended is unmapped and
  *     each given up stays mapped (2.4); the ring's mappings are gone; and
  *     the process's mapped pages, counted from /proc/self/maps once
@@ -757,6 +759,9 @@ static uint32_t sc_check(const scenario *s, lc_result r, const sc_expect *e, sc_
     if (wake_kept) {
         if (!e->closes_withheld) {
             if (!e->ring_may_fail || e->hits == 0) sc_break("the eventfd kept, with no enter failed for good", sc.wake_fd);
+            /* and the program is told: that enter's errno is lio_run's
+             * .error, main ended or not */
+            if (r.error == 0) sc_break("the eventfd and the run's memory kept, with lio_run's .error 0", sc.wake_fd);
             allowed += 1;
         }
     }
@@ -1239,6 +1244,59 @@ static void test_fault_each_completion_of_the_read_of_the_eventfd(void) {
             TEST_ASSERT_EQ(wake_slept, LC_ERR_CANCELED);
         }
         TEST_ASSERT(counted_enters <= 16);
+    }
+}
+
+/* --- An enter that fails under the cancel of that read, as the run returns (A.9) --- */
+
+static int32_t under_error;
+static uint32_t under_count;
+static int32_t under_fd;
+
+static void ends_under_a_failing_enter(void *arg) {
+    (void)arg;
+    under_fd = (int32_t)(sc_stopper.opaque[1] & 0xFFFFFFFFu) - 1;
+    /* wait until the kernel holds the read of the eventfd: each sleep
+     * that waits makes an enter, which submits it */
+    while (fk.held_count == 0) (void)lio_sleep_until(lio_after_ms(1));
+    /* main ends here, so the next enter is the one that carries the
+     * read's cancel: it fails, alone or with every one after it */
+    fk.enter_at = (uint32_t)fk.enters + 1;
+    fk.enter_count = under_count;
+    fk.enter_error = under_error;
+}
+
+static void test_fault_an_enter_that_fails_under_the_cancel_of_the_eventfds_read_is_the_runs_error(void) {
+    static const int32_t errors[] = { LC_ERR_BADF, LC_ERR_NXIO, LC_ERR_NOMEM, LC_ERR_FAULT };
+    for (size_t i = 0; i < sizeof errors / sizeof errors[0]; i++) {
+        for (uint32_t count = 0; count < 2; count++) {
+            fk_reset();
+            lio_stopper fresh = LIO_STOPPER_INIT;
+            sc_stopper = fresh;
+            under_error = errors[i];
+            under_count = count;
+            under_fd = -1;
+            lio_options options = lio_options_default();
+            options.max_tasks = 2;
+            options.stopper = &sc_stopper;
+            uint32_t fds = open_fds();
+            lc_result r = lio_run_on(counting(&fk_kernel, 64), &options, ends_under_a_failing_enter, NULL);
+            /* main ended, and no task was given up: the enter's errno is
+             * what tells the program that something stays */
+            TEST_ASSERT_EQ(r.value, 0);
+            TEST_ASSERT_EQ(r.error, errors[i]);
+            TEST_ASSERT_EQ(fk.enter_failed, 1u);   /* and no enter after it */
+            /* the read is the kernel's still, so the eventfd stays open,
+             * and the run's memory, which the read would write, mapped
+             * (rule 2) */
+            TEST_ASSERT_EQ(fk.held_count, 1u);
+            TEST_ASSERT(fd_open(under_fd));
+            TEST_ASSERT_EQ(open_fds(), fds + 1);
+            TEST_ASSERT(!fk.open);
+            /* the stopper is the program's again: the next run takes it */
+            TEST_ASSERT_EQ(sc_stopper.opaque[1], 0u);
+            lc_kernel_close_file(under_fd);
+        }
     }
 }
 
@@ -1816,6 +1874,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_fault_each_completion_of_a_task_read);
     TEST_RUN(test_fault_a_read_cut_by_each_reason_and_each_answer_of_its_cancel);
     TEST_RUN(test_fault_each_completion_of_the_read_of_the_eventfd);
+    TEST_RUN(test_fault_an_enter_that_fails_under_the_cancel_of_the_eventfds_read_is_the_runs_error);
     TEST_RUN(test_fault_each_call_of_the_ring_set_up_fails);
     TEST_RUN(test_fault_each_enter_fails_in_turn_with_each_errno);
     TEST_RUN(test_fault_every_enter_fails_from_each_one_on);

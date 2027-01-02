@@ -689,7 +689,13 @@ typedef void (*lio_task_fn)(void *arg);
  * from before the run or made during it, ends the run as above, .error 0.
  * A read of the eventfd that fails, as when the program closed its fd,
  * ends the run too, as nothing could wake it for a stop any more, and
- * .error is that read's errno. A run with a stopper whose tasks all wait
+ * .error is that read's errno. As it returns, the run cancels that read
+ * and waits, up to stop_ms, for the kernel to give it up. Where the
+ * kernel does not, as on a ring that failed, the eventfd and the loop's
+ * memory, into which the kernel may still write the read's count, stay,
+ * open and mapped, for the life of the process; and an io_uring_enter
+ * that fails then with an error no wait can pass gives .error its errno,
+ * though main has ended. A run with a stopper whose tasks all wait
  * for ever (lio_sleep_until with LIO_NO_DEADLINE) waits for the stop,
  * which can still end their waits, where one without stops the program.
  *
