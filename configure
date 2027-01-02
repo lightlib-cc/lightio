@@ -310,6 +310,17 @@ fi
 # a wrong value, so that a read of a local never written shows there,
 # which neither ASan nor UBSan reports; as lightdata does.
 #
+# -fno-strict-aliasing: the compiler does not conclude, from the types of
+# two pointers alone, that they name different memory. The library reads
+# the program's lio_stopper and lio_scope, which the program declares as
+# arrays of words, as structs of its own that hold pointers. ISO C leaves
+# that undefined. Both structs are marked may_alias, which GCC and clang
+# honour, so no build today reads a stale value; but the mark forgotten
+# on the next such struct would be a wrong read that no warning, suite or
+# sanitizer shows, and with the flag that mistake cannot be made. It
+# costs under half a percent of the library's text with GCC on x86_64,
+# under one percent on aarch64, and nothing with clang.
+#
 # own_flags CC [INIT] sets OWN_WARN, LIB_WARN and HARDEN for the compiler
 # CC, with -ftrivial-auto-var-init=INIT, zero when INIT is not given. GCC
 # and clang each get the warnings they have, told apart by __clang__. Each
@@ -333,7 +344,7 @@ own_flags() {
         OWN_WARN="$OWN_WARN -Wtrampolines"
         LIB_WARN="-Wcast-align=strict -Wswitch-enum"
     fi
-    HARDEN="-ftrivial-auto-var-init=${2:-zero}"
+    HARDEN="-fno-strict-aliasing -ftrivial-auto-var-init=${2:-zero}"
     for flag in $OWN_WARN $LIB_WARN $HARDEN; do
         if ! own_out=$(printf 'typedef int lio_probe;\n' | $1 -Werror $flag -c -x c - -o /dev/null 2>&1); then
             echo "$1 does not take $flag, which lightio's own objects are built with."
