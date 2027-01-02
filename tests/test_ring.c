@@ -1693,10 +1693,21 @@ static void test_ring_on_linux_a_ring_without_its_restrictions_is_closed_as_enab
 static lio_loop *again_loop;
 static _Atomic(int32_t) again_nop;
 
+/* The ring of again_loop, to stage a NOP on: lio_loop_ring gives the
+ * loop's ring read only, as the loop's own, and this test, on the thread
+ * that ran the loop, its issuer, stages on it once the run is over. The
+ * cast takes the const away, which -Wcast-qual reports: here, on purpose. */
+static lio_ring *again_ring(void) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-qual"
+    return (lio_ring *)lio_loop_ring(again_loop);
+#pragma GCC diagnostic pop
+}
+
 static int32_t run_and_try_a_nop(void *arg) {
     (void)arg;
     lio_loop_run(again_loop);
-    atomic_store(&again_nop, nop_on((lio_ring *)lio_loop_ring(again_loop)));
+    atomic_store(&again_nop, nop_on(again_ring()));
     return 0;
 }
 
@@ -1717,7 +1728,7 @@ static void test_ring_on_linux_a_ring_made_again_is_restricted_too(void) {
     lc_sysret pid = lc_kernel_fork();
     if (pid == 0) {
         lio_loop_run(again_loop);
-        lc_kernel_exit(nop_on((lio_ring *)lio_loop_ring(again_loop)) == -LC_ERR_ACCES ? 0 : 10);
+        lc_kernel_exit(nop_on(again_ring()) == -LC_ERR_ACCES ? 0 : 10);
     }
     TEST_REQUIRE(pid > 0);
     int32_t status = -1;

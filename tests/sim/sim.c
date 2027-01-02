@@ -259,6 +259,9 @@ static void trace_bytes(const char *text, size_t length) {
     }
 }
 
+/* The format is sim_trace's, which its callers' formats are checked
+ * against (sim.h) */
+__attribute__((format(printf, 1, 0)))
 static void vtrace(const char *format, va_list args) {
     char line[512];
     int head = snprintf(line, sizeof line, "%lld ", (long long)(S.now - S.start));

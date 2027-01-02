@@ -48,6 +48,12 @@
 # regress programs skips, and lightc's runner fails a program that skips
 # them all; the ring's suite still runs its tests on a kernel of its own.
 #
+# Every object compiled from lightio's sources, in every mode, takes the
+# warnings and the hardening that "Warnings and hardening of lightio's own
+# objects" below lists and explains, and configure prints them. A compiler
+# that does not take one of them stops configure, which names it: GCC 12
+# or clang 16, or newer.
+#
 # lightc is found in this order:
 #   1. LIGHTC=/path   in the environment
 #   2. lightc/        the pinned git submodule (git submodule update --init)
@@ -222,6 +228,125 @@ if printf 'int x;\n' | $CC -Werror -Wgnu-auto-type -c -x c - -o /dev/null >/dev/
     TEST_WARN=" -Wno-gnu-auto-type"
 fi
 
+# --- Warnings and hardening of lightio's own objects (S.5) ---
+
+# Every object compiled from lightio's sources, in every mode, the hosted
+# lane's too, takes OWN_WARN beside WARN, and the library's own sources,
+# src/*.c, LIB_WARN as well: the library, the suites, the regress
+# programs, the examples, the benchmark and the simulation. lightc's
+# objects take none of them: the submodule's build compiles its library
+# with lightc's own flags, and the hosted lane lightc's sources with
+# lightc_cflags. A warning that lightc's headers gave would be lightio's to
+# answer; they give none of these.
+#
+# What each warning is for, in the library:
+# - -Wconversion and -Wsign-conversion: each implicit conversion that may
+#   change a value, as a length, a count, an fd, an index, a timeout or a
+#   result of the kernel's narrowed or turned negative, is written as a
+#   conversion the code shows it may make, or has the type it needs;
+# - -Wshadow: no name of a scope hides another's;
+# - -Wcast-qual: no cast takes const or volatile away; -Wcast-align (with
+#   GCC, =strict, which warns on every target, where plain -Wcast-align
+#   warns only where the hardware needs alignment): no cast of a pointer
+#   to a type of stricter alignment;
+# - -Wstrict-prototypes, -Wmissing-prototypes, -Wmissing-declarations
+#   (GCC), -Wmissing-variable-declarations, -Wold-style-definition (GCC)
+#   and -Wredundant-decls: each function and object with external linkage
+#   is declared once, with its parameters, in the header its callers see;
+# - -Wundef: no #if on a macro that is not defined, which counts as 0;
+# - -Wvla and -Walloca: no stack allocation of a size known at run time,
+#   on a task's stack of a fixed size;
+# - -Wformat=2: a format that is not a literal is a report;
+# - -Wnull-dereference: a path that the compiler sees dereference NULL;
+# - -Wimplicit-fallthrough: a case that falls into the next says so;
+# - -Wdouble-promotion, -Wfloat-equal: no float in the loop should need
+#   them, and none slips in;
+# - -Wpointer-arith: no arithmetic on void * or a function pointer;
+# - -Wwrite-strings: a string literal is const;
+# - -Wswitch-enum (the library only): a switch on an enum names every value,
+#   even with a default, so that a value added to the enum is a report at
+#   each switch;
+# - GCC's -Wlogical-op, -Wduplicated-cond and -Wduplicated-branches: a
+#   condition or a branch that is written twice, or a logical operator
+#   where a bitwise one was meant; -Wshift-overflow=2: a shift into the
+#   sign bit; -Wjump-misses-init and -Wtrivial-auto-var-init: a jump past
+#   an initialisation, which -ftrivial-auto-var-init below then cannot
+#   make either; -Wtrampolines: no nested function that would need an
+#   executable stack;
+# - clang's -Wshadow-all, its fuller -Wshadow; -Wcomma, -Wextra-semi-stmt
+#   and -Wunreachable-code-aggressive: a comma operator, an empty
+#   statement or code that cannot run, each a slip more often than not;
+#   -Wassign-enum: a value outside its enum stored in one;
+#   -Wconditional-uninitialized: a variable that some path reads before
+#   any writes it; -Wloop-analysis: a loop whose variable does not move;
+#   -Wcast-function-type-strict: a function called through a pointer of
+#   another type; -Wshift-sign-overflow: a shift into the sign bit.
+# The suites, the regress programs, the examples, the benchmark and the
+# simulation take the same but -Wcast-align and -Wswitch-enum: their fake
+# kernels lay a ring out as Linux does, in buffers they align themselves,
+# and their switches over a test's own cases take a few and leave the rest
+# to a default, on purpose. Left out everywhere, and why: GCC's
+# -Warith-conversion, which reports conversions that cannot change a value
+# and so asks for casts that say nothing; -Wbad-function-cast, whose case,
+# a call of an undeclared function taken as an int, C23 refuses already;
+# -Wswitch-default, which would hide what -Wswitch tells of a switch over
+# an enum with no default; clang's -Wcovered-switch-default, which would
+# refuse the default that stops on a corrupt value; -Wpadded and clang's
+# -Wunsafe-buffer-usage, which report layouts and every use of a pointer,
+# not defects; -Wframe-larger-than, as stack clash probes keep a large
+# frame from stepping over a guard (the library's largest is under 1.4
+# KiB, in every mode); -Wunused-macros and -Wunsuffixed-float-constants, which
+# are about style, the latter lightc's.
+#
+# -ftrivial-auto-var-init=zero: an automatic variable that its declaration
+# leaves uninitialized is zeroed where it is declared, so the bytes of it
+# that a path reads, copies or passes on before writing them are zeros, and
+# never what an earlier call or an earlier task left on the stack. It is a
+# floor, not a value to rely on: both compilers still take such a read as
+# undefined, and warn of it as they did. It changes nothing a correct
+# program sees. GCC 12 and clang 16 are the first to take it. The hosted
+# lane takes =pattern in its place, which fills such a local with a
+# repeated byte (0xFE for GCC, 0xAA for clang) that the simulation sees as
+# a wrong value, so that a read of a local never written shows there,
+# which neither ASan nor UBSan reports; as lightdata does.
+#
+# own_flags CC [INIT] sets OWN_WARN, LIB_WARN and HARDEN for the compiler
+# CC, with -ftrivial-auto-var-init=INIT, zero when INIT is not given. GCC
+# and clang each get the warnings they have, told apart by __clang__. Each
+# flag is tried with -Werror, as a compiler may take a flag it does not
+# know with no more than a warning: one that a compiler does not take
+# stops configure, which names it, so that no build loses a flag in
+# silence.
+own_flags() {
+    OWN_WARN="-Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wstrict-prototypes -Wmissing-prototypes"
+    OWN_WARN="$OWN_WARN -Wmissing-variable-declarations -Wredundant-decls -Wundef -Wvla -Walloca -Wformat=2"
+    OWN_WARN="$OWN_WARN -Wnull-dereference -Wimplicit-fallthrough -Wdouble-promotion -Wfloat-equal"
+    OWN_WARN="$OWN_WARN -Wpointer-arith -Wwrite-strings"
+    if printf '#ifdef __clang__\nclang\n#endif\n' | $1 -E -P -x c - 2>/dev/null | grep -qx clang; then
+        OWN_WARN="$OWN_WARN -Wshadow-all -Wcomma -Wextra-semi-stmt -Wunreachable-code-aggressive -Wassign-enum"
+        OWN_WARN="$OWN_WARN -Wconditional-uninitialized -Wloop-analysis -Wcast-function-type-strict"
+        OWN_WARN="$OWN_WARN -Wshift-sign-overflow"
+        LIB_WARN="-Wcast-align -Wswitch-enum"
+    else
+        OWN_WARN="$OWN_WARN -Wmissing-declarations -Wold-style-definition -Wlogical-op -Wduplicated-cond"
+        OWN_WARN="$OWN_WARN -Wduplicated-branches -Wshift-overflow=2 -Wjump-misses-init -Wtrivial-auto-var-init"
+        OWN_WARN="$OWN_WARN -Wtrampolines"
+        LIB_WARN="-Wcast-align=strict -Wswitch-enum"
+    fi
+    HARDEN="-ftrivial-auto-var-init=${2:-zero}"
+    for flag in $OWN_WARN $LIB_WARN $HARDEN; do
+        if ! own_out=$(printf 'typedef int lio_probe;\n' | $1 -Werror $flag -c -x c - -o /dev/null 2>&1); then
+            echo "$1 does not take $flag, which lightio's own objects are built with."
+            case $flag in
+                -ftrivial-auto-var-init=*) echo "It needs GCC 12 or clang 16, or newer." ;;
+            esac
+            echo "The compiler said:"
+            printf '%s\n' "$own_out" | head -n 5
+            exit 1
+        fi
+    done
+}
+
 mkdir -p "$BUILDDIR"
 
 # --- The hosted lane: ./configure hosted ---
@@ -288,6 +413,9 @@ if [ "$MODE" = hosted ]; then
     else
         HOSTED_CSTD="-std=c2x"
     fi
+    # The warnings and the hardening of lightio's own objects, of this
+    # compiler, with =pattern (above)
+    own_flags "$HOSTED_CC" pattern
     HOSTED_SAN="-fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
     HOSTED_CFLAGS="$HOSTED_CSTD -O1 -g -fno-omit-frame-pointer $HOSTED_SAN"
     # lightc's ABI tag, lc_abi_MAJOR_MINOR, of its version.
@@ -369,8 +497,9 @@ ninja_required_version = 1.3
 builddir = ${BUILDDIR}
 
 cc = ${HOSTED_CC}
-cflags = ${HOSTED_CFLAGS} ${WARN} -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
-sim_cflags = ${HOSTED_CFLAGS} ${WARN} -Iinclude -isystem ${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+# The loop's sources, as the library's; the simulation's, as the suites'
+cflags = ${HOSTED_CFLAGS} ${WARN} ${OWN_WARN} ${LIB_WARN} ${HARDEN} -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+sim_cflags = ${HOSTED_CFLAGS} ${WARN} ${OWN_WARN} ${HARDEN} -Iinclude -isystem ${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
 lightc_cflags = ${HOSTED_CFLAGS} -I${LIGHTC}/include
 ldflags = ${HOSTED_SAN} -Wl,--defsym=${HOSTED_ABI_TAG}=0${LDFLAGS:+ ${LDFLAGS}}
 
@@ -404,6 +533,9 @@ build hosted-test: hosted_run | ${HOSTED_PROGRAMS} tests/sim/run.sh tests/sim/pr
 default ${HOSTED_PROGRAMS}
 HOSTED_EOF
     echo "Configured: hosted, the simulated kernel (cc=${HOSTED_CC}, arch=${ARCH}, lightc=${LIGHTC} ${LIGHTC_VERSION})"
+    echo "  warn    $WARN $OWN_WARN"
+    echo "  library $LIB_WARN"
+    echo "  harden  $HARDEN"
     echo "  ninja              — build build/sim/lio_sim and the proofs' programs"
     echo "  ninja hosted-test  — run tests/sim/run.sh"
     exit 0
@@ -436,6 +568,10 @@ if [ "$ARCH" = aarch64 ] &&
     COMMON_FLAGS="$COMMON_FLAGS --param stack-clash-protection-guard-size=12"
 fi
 COMMON_FLAGS="$COMMON_FLAGS -fno-math-errno -ffp-contract=off -ffunction-sections -fdata-sections -fPIE${ARCH_FLAGS:+ ${ARCH_FLAGS}}"
+
+# And the warnings and the hardening of lightio's own objects ("Warnings
+# and hardening of lightio's own objects" above), with =zero
+own_flags "$CC"
 
 case "$MODE" in
     debug)
@@ -633,7 +769,9 @@ ar = ${AR}
 ldscript = ${LIGHTC}/${LDSCRIPT}
 # lightio's include/ comes before lightc's: lightc 0.2.x still has its own
 # copy of <lightio/lightio.h>, which 0.3.0 removes.
-cflags = ${MODE_CFLAGS} ${COMMON_FLAGS} -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+cflags = ${MODE_CFLAGS} ${OWN_WARN} ${COMMON_FLAGS} ${HARDEN} -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+# The library's own sources, src/*.c, which take LIB_WARN too
+lib_cflags = ${MODE_CFLAGS} ${OWN_WARN} ${LIB_WARN} ${COMMON_FLAGS} ${HARDEN} -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
 ldflags = ${MODE_LDFLAGS}${LDFLAGS:+ ${LDFLAGS}}
 # What every program here links: lightio, then lightc. lightc 0.2.x's
 # liblightc.a still holds its own lightio.o, which 0.3.0 removes; with
@@ -684,10 +822,15 @@ rule run_benchmarks
 # --- The library ---
 
 build \$builddir/lib/lightio.o: cc src/lightio.c
+  cflags = \$lib_cflags
 build \$builddir/lib/ring.o: cc src/ring.c
+  cflags = \$lib_cflags
 build \$builddir/lib/ops.o: cc src/ops.c
+  cflags = \$lib_cflags
 build \$builddir/lib/task.o: cc src/task.c
+  cflags = \$lib_cflags
 build \$builddir/lib/handle.o: cc src/handle.c
+  cflags = \$lib_cflags
 build \$builddir/liblightio.a: ar \$builddir/lib/lightio.o \$builddir/lib/ring.o \$builddir/lib/ops.o \$builddir/lib/task.o \$builddir/lib/handle.o
 ${LIGHTC_EDGES}
 # --- The ABI tag of <lightio/version.h> ---
@@ -772,4 +915,7 @@ EOF
 echo "Configured: lightio $VERSION, $DESC"
 echo "  CC      $CC ($ARCH)"
 echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
+echo "  warn    $WARN $OWN_WARN"
+echo "  library $LIB_WARN"
+echo "  harden  $HARDEN"
 echo "Run ninja to build, ninja test to test."

@@ -26,7 +26,9 @@ jobs:
   # have io_uring, so no test may skip for want of it: lightc's runner fails
   # a program that skips every test. faultinject also compiles the regress
   # programs' fault-rule tests. CFLAGS=-Werror makes every warning of
-  # lightio's fail the cell; lightc's build gets none of it.
+  # lightio's fail the cell; lightc's build gets none of it. configure
+  # prints the warnings and the hardening flags lightio's objects are built
+  # with (S.5), and stops, naming the flag, on a compiler that lacks one.
   build:
     name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} ${{ matrix.cc }} ${{ matrix.mode }}
     runs-on: ${{ matrix.runner }}

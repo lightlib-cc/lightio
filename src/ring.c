@@ -237,14 +237,30 @@ static bool lio_layout_fits(const lio_uring_params *params, uint32_t sq_entries,
     return true;
 }
 
+/* The field at `offset` of the queues' mapping at `queues`, as the
+ * pointer of its own type that the caller takes it in: lio_layout_fits
+ * checked, before anything was mapped, that each offset the ring uses lies
+ * inside the mapping and is a multiple of its field's alignment, and the
+ * mapping begins on a page, so the field is aligned for its type. A void
+ * pointer, so that no cast says less than this: each field is a uint32_t
+ * but the completions, which are lio_uring_cqe. */
+static void *lio_queues_at(void *queues, uint32_t offset) {
+    return (uint8_t *)queues + offset;
+}
+
+/* The same, of a field the ring only reads */
+static const void *lio_queues_const_at(const void *queues, uint32_t offset) {
+    return (const uint8_t *)queues + offset;
+}
+
 /* Whether the values the kernel wrote in the queues' mapping, as it set
  * the ring up, are a new ring's of the sizes asked for: each queue's mask
  * and entries, and nothing submitted or waiting. */
-static bool lio_values_fit(const lio_ring *ring, const uint8_t *queues, const lio_uring_params *params) {
-    const uint32_t *sq_mask = (const uint32_t *)(queues + params->sq_off.ring_mask);
-    const uint32_t *sq_entries = (const uint32_t *)(queues + params->sq_off.ring_entries);
-    const uint32_t *cq_mask = (const uint32_t *)(queues + params->cq_off.ring_mask);
-    const uint32_t *cq_entries = (const uint32_t *)(queues + params->cq_off.ring_entries);
+static bool lio_values_fit(const lio_ring *ring, const void *queues, const lio_uring_params *params) {
+    const uint32_t *sq_mask = lio_queues_const_at(queues, params->sq_off.ring_mask);
+    const uint32_t *sq_entries = lio_queues_const_at(queues, params->sq_off.ring_entries);
+    const uint32_t *cq_mask = lio_queues_const_at(queues, params->cq_off.ring_mask);
+    const uint32_t *cq_entries = lio_queues_const_at(queues, params->cq_off.ring_entries);
     return lio_load_acquire(sq_mask) == ring->sq_mask && lio_load_acquire(sq_entries) == ring->sq_entries &&
            lio_load_acquire(cq_mask) == ring->cq_mask && lio_load_acquire(cq_entries) == ring->cq_entries &&
            lio_load_acquire(ring->sq_head) == lio_load_acquire(ring->sq_tail) &&
@@ -328,17 +344,17 @@ int32_t lio_ring_setup(lio_ring *ring, const lio_ring_kernel *kernel, uint32_t s
         return sqes.error;
     }
 
-    uint8_t *base = queues.value;
-    ring->sq_head    = (const uint32_t *)(base + params.sq_off.head);
-    ring->sq_tail    = (uint32_t *)(base + params.sq_off.tail);
-    ring->sq_flags   = (const uint32_t *)(base + params.sq_off.flags);
-    ring->sq_array   = (uint32_t *)(base + params.sq_off.array);
+    void *base = queues.value;
+    ring->sq_head    = lio_queues_at(base, params.sq_off.head);
+    ring->sq_tail    = lio_queues_at(base, params.sq_off.tail);
+    ring->sq_flags   = lio_queues_at(base, params.sq_off.flags);
+    ring->sq_array   = lio_queues_at(base, params.sq_off.array);
     ring->sqes       = sqes.value;
     ring->sq_entries = sq_entries;
     ring->sq_mask    = sq_entries - 1;
-    ring->cq_head    = (uint32_t *)(base + params.cq_off.head);
-    ring->cq_tail    = (const uint32_t *)(base + params.cq_off.tail);
-    ring->cqes       = (const lio_uring_cqe *)(base + params.cq_off.cqes);
+    ring->cq_head    = lio_queues_at(base, params.cq_off.head);
+    ring->cq_tail    = lio_queues_at(base, params.cq_off.tail);
+    ring->cqes       = lio_queues_at(base, params.cq_off.cqes);
     ring->cq_entries = cq_entries;
     ring->cq_mask    = cq_entries - 1;
     if (!lio_values_fit(ring, base, &params)) {

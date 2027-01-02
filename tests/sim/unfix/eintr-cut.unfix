@@ -9,5 +9,5 @@
 <<<
     if (LIO_EINTR_AFTER_OUR_CANCEL_IS_CUT && why != 0 && t->cut && got == -LC_ERR_INTR) {
 ===
-    if (false && why != 0 && t->cut && got == -LC_ERR_INTR) {   /* V.1's unfix: no EINTR rule */
+    if ((false) && why != 0 && t->cut && got == -LC_ERR_INTR) {   /* V.1's unfix: no EINTR rule */
 >>>

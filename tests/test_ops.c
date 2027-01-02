@@ -874,7 +874,7 @@ static uint32_t *l_field(uint32_t offset) {
 
 /* The byte b of message k of connection c, as it sends it */
 static uint8_t l_byte(int32_t c, uint32_t k, uint32_t b) {
-    return (uint8_t)(c * 31 + k * 7 + b);
+    return (uint8_t)((uint32_t)c * 31 + k * 7 + b);   /* c, a connection's index, is not negative */
 }
 
 static void l_ready(uint64_t user_data, int32_t res) {

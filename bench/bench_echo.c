@@ -279,7 +279,6 @@ static int32_t watchdog(void *arg) {
         last = now;
         if (still_ms >= STALL_MS) fail("nothing completed for 10 s", 0);
     }
-    return 0;
 }
 
 /* ===== The server ===== */

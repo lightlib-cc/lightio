@@ -2574,7 +2574,8 @@ static void test_task_a_task_that_does_not_end_is_given_up_at_the_bound(void) {
     /* The read the kernel will not give back: the run waits in the kernel
      * for it, its wait bounded by the end's bound, then gives up */
     tk_reset(54);
-    cl_locks = cl_blocks = cl_ended = 0;
+    cl_locks = cl_blocks = 0;
+    cl_ended = 0;
     polite_ended = false;
     tk.plan[AT_READ].on_cancel = TK_IGNORED;
     lc_bytes_fill(cl_result, 0xff, sizeof cl_result);

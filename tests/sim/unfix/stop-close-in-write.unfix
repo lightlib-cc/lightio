@@ -8,5 +8,5 @@
 <<<
     if (close && lio_stopper_writing(run->stopper) > 0) {
 ===
-    if (false) {   /* A.9's unfix: no wait for the stops in their write */
+    if ((false)) {   /* A.9's unfix: no wait for the stops in their write */
 >>>

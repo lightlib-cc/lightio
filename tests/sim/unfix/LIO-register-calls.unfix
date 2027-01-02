@@ -14,5 +14,5 @@
 <<<
     if (check != -LC_ERR_ACCES) {
 ===
-    if (check != -LC_ERR_ACCES && false) {   /* V.1's unfix: no check */
+    if (check != -LC_ERR_ACCES && (false)) {   /* V.1's unfix: no check */
 >>>

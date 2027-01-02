@@ -45,6 +45,8 @@
 
 #include <lightc/assert.h>
 #include <lightc/coroutine.h>
+#include <lightc/memory.h>   /* lc_runtime_page_size, which this gives */
+#include <lightc/print.h>    /* lc_print_string and lc_print_unsigned, which this gives */
 #include <lightc/thread.h>
 #include <lightio/lightio.h>
 #include "sim.h"

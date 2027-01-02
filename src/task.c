@@ -828,9 +828,16 @@ _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && sizeof(long long) == sizeof(uint64
                                           "static object of the program's, `static lio_stopper s = "             \
                                           "LIO_STOPPER_INIT;`"
 
-/* The stopper's state, or a panic with `misuse` */
-static lio_stopper_state *lio_stopper_of(const lio_stopper *stopper, const char *misuse) {
-    lio_stopper_state *s = (lio_stopper_state *)(uintptr_t)stopper;
+/* The stopper's state, to read, or a panic with `misuse` */
+static const lio_stopper_state *lio_stopper_seen(const lio_stopper *stopper, const char *misuse) {
+    const lio_stopper_state *s = (const lio_stopper_state *)stopper;
+    if (s == NULL || __atomic_load_n(&s->mark, __ATOMIC_RELAXED) != LIO_STOPPER_MARK) lc_panic(misuse);
+    return s;
+}
+
+/* The same, to change */
+static lio_stopper_state *lio_stopper_of(lio_stopper *stopper, const char *misuse) {
+    lio_stopper_state *s = (lio_stopper_state *)stopper;
     if (s == NULL || __atomic_load_n(&s->mark, __ATOMIC_RELAXED) != LIO_STOPPER_MARK) lc_panic(misuse);
     return s;
 }
@@ -907,7 +914,7 @@ bool lio_stopper_publish(lio_stopper *stopper, int32_t fd) {
 }
 
 bool lio_stopper_stopped(const lio_stopper *stopper) {
-    return (lio_word(lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"))) & STOPPER_STOP) != 0;
+    return (lio_word(lio_stopper_seen(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"))) & STOPPER_STOP) != 0;
 }
 
 void lio_stopper_unpublish(lio_stopper *stopper) {
@@ -918,7 +925,7 @@ void lio_stopper_unpublish(lio_stopper *stopper) {
 }
 
 uint32_t lio_stopper_writing(const lio_stopper *stopper) {
-    return (uint32_t)(lio_word(lio_stopper_of(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"))) >> STOPPER_WRITING_SHIFT);
+    return (uint32_t)(lio_word(lio_stopper_seen(stopper, LIO_STOPPER_NOT_SET_UP("lio_run"))) >> STOPPER_WRITING_SHIFT);
 }
 
 void lio_stopper_give_back(lio_stopper *stopper) {
@@ -960,8 +967,10 @@ static int32_t lio_stack_map(const lio_run_loop *run, uint8_t cls, void **map, s
  * which a sanitizer may hold poisoned (V.1's hosted lane). */
 __attribute__((no_sanitize_address))
 static uint64_t lio_stack_depth(const lio_run_loop *run, const lio_task *t) {
-    const uint64_t *low = (const uint64_t *)((uint8_t *)t->map + run->guard);
-    const uint64_t *high = (const uint64_t *)((uint8_t *)t->map + t->map_size);
+    /* The guard and the mapping are whole pages, so both ends are words */
+    const uint64_t *map = t->map;
+    const uint64_t *low = map + run->guard / sizeof *map;
+    const uint64_t *high = map + t->map_size / sizeof *map;
     const volatile uint64_t *word = low;
     while (word < high && *word == 0) word++;
     return (uint64_t)((uintptr_t)high - (uintptr_t)word);
@@ -1338,7 +1347,13 @@ static void lio_deliver(lio_run_loop *run, const lio_uring_cqe *cqe) {
 
 /* Take the completions waiting, the completion queue's entries at most */
 static void lio_take(lio_run_loop *run) {
-    lio_uring_cqe cqes[LIO_RUN_REAP];
+    /* Not filled with zeros as it is declared, as -ftrivial-auto-var-init
+     * would (configure): lio_ring_reap writes the first n entries, n its
+     * count, and only those are read, so no byte that a write did not put
+     * here is ever read or passed on. Its 1 KiB of zeros cost each pass
+     * that takes completions about 15 ns, a tenth of an operation's whole
+     * cost on a kernel of memory (S.5). */
+    __attribute__((uninitialized)) lio_uring_cqe cqes[LIO_RUN_REAP];
     uint32_t taken = 0;
     while (taken < run->ring.cq_entries) {
         uint32_t n = lio_ring_reap(&run->ring, cqes, LIO_RUN_REAP);
@@ -1640,6 +1655,7 @@ lc_result lio_run_on(const lio_ring_kernel *kernel, const lio_options *options, 
     run->capacity = o.max_tasks;
     run->free_head = run->ready_head = run->ready_tail = run->current = NIL;
     run->cancel_head = run->cancel_tail = NIL;
+    /* A class, 0 to LIO_STACK_CLASSES - 1: lio_options_valid found one */
     run->default_class = (uint32_t)lio_class_of(o.default_stack);
     run->max_stack_bytes = o.max_stack_bytes;
     size_t page = lc_runtime_page_size();

@@ -718,7 +718,7 @@ static int32_t many_stopper_thread(void *arg) {
 
 static int32_t many_runner(void *arg) {
     int32_t index = (int32_t)(intptr_t)arg;
-    uint64_t seed = 0x9e3779b97f4a7c15ULL * (uint64_t)(index + 1);
+    uint64_t seed = 0x9e3779b97f4a7c15ULL * ((uint64_t)index + 1);
     for (int32_t k = 0; k < MANY_RUNS; k++) {
         seed ^= seed << 13;
         seed ^= seed >> 7;

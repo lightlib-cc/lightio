@@ -107,10 +107,18 @@ int main(int argc, char **argv, char **envp) {
     uint16_t port = 8080;
 
     if (argc > 1) {
-        /* Simple port parsing */
-        port = 0;
-        for (const char *p = argv[1]; *p >= '0' && *p <= '9'; p++)
-            port = port * 10 + (*p - '0');
+        /* The port: digits alone, 1 to 65535. Anything else is refused,
+         * rather than taken as another port, as a number past 65535 would
+         * wrap to one. */
+        uint32_t parsed = 0;
+        const char *p = argv[1];
+        for (; *p >= '0' && *p <= '9' && parsed <= 65535; p++) parsed = parsed * 10 + (uint32_t)(*p - '0');
+        if (p == argv[1] || *p != '\0' || parsed == 0 || parsed > 65535) {
+            static const char usage[] = "usage: lightio_http [port], a port of 1 to 65535";
+            lc_print_line(STDERR, usage, sizeof usage - 1);
+            return 2;
+        }
+        port = (uint16_t)parsed;   /* 1 to 65535, as just checked */
     }
 
     /* lio_loop_create_ex says why there is no loop: ENOSYS or EPERM where
